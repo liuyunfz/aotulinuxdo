@@ -62,6 +62,14 @@ async function readConnectAccount(message, sender) {
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.type === 'AUTOLINUXDO_OPEN_NODES') {
+    if (!['https://linux.do/', 'https://idcflare.com/'].some(origin => sender.url?.startsWith(origin))) return false;
+    chrome.runtime.openOptionsPage().then(
+      () => sendResponse({ ok: true }),
+      () => sendResponse({ ok: false })
+    );
+    return true;
+  }
   if (message?.type === 'AUTOLINUXDO_CONNECT_ACCOUNT') {
     if (!sender.url?.startsWith('https://linux.do/')) {
       sendResponse({ ok: false, error: '仅允许 Linux.do 页面读取账户信息' });

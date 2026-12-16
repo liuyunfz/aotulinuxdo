@@ -1774,7 +1774,7 @@ class BrowseController {
             console.log('[标签页] 自动阅读运行中，强制切换到阅读标签页');
         } else {
             this.activeTab = Storage.get('activeTab', 1);
-            if (![1, 3, 6].includes(this.activeTab)) {
+            if (![1, 3, 5, 6].includes(this.activeTab)) {
                 this.activeTab = 1;
                 Storage.set('activeTab', this.activeTab);
             }
@@ -3100,9 +3100,9 @@ class BrowseController {
             }
 
             /* 标签页导航栏 */
-            .tab-nav {
+            .linuxdo-helper-panel .tab-nav {
                 display: grid;
-                grid-template-columns: repeat(3, 1fr);
+                grid-template-columns: 1fr 1.4fr 1fr 1fr;
                 gap: 5px;
                 padding: 7px 10px;
                 position: sticky;
@@ -4681,6 +4681,7 @@ class BrowseController {
             this.tabConfig = {
                 1: { icon: '📊', name: '账号' },
                 3: { icon: '📖', name: '阅读' },
+                5: { icon: '🌐', name: '节点' },
                 6: { icon: '🔧', name: '设置' }
             };
 
@@ -4691,7 +4692,7 @@ class BrowseController {
 
             // 按照保存的顺序创建标签按钮
             this.tabButtons = {};
-            [1, 3, 6].forEach(tabId => {
+            [1, 3, 5, 6].forEach(tabId => {
                 const tabBtn = this.createTabButton(tabId);
                 if (!tabBtn) return;
                 tabNav.appendChild(tabBtn);
@@ -4771,6 +4772,12 @@ class BrowseController {
             tab3Content.appendChild(this.topicStatusContainer);
 
             this.tabContainer.appendChild(tab3Content);
+
+            const nodes = this.createNodeSection();
+            nodes.className = 'lda-tab-content' + (this.activeTab === 5 ? ' active' : '');
+            nodes.dataset.tab = '5';
+            nodes.insertAdjacentHTML('afterbegin', '<div class="lda-tab-content-title">🌐 订阅与节点</div>');
+            this.tabContainer.appendChild(nodes);
 
             // ========== 标签页6内容：设置 ==========
             const tab6Content = document.createElement("div");
@@ -4961,6 +4968,10 @@ class BrowseController {
                     this.loadUserTrustLevel();
                 }
             });
+
+            content.appendChild(this.createInnerCollapsibleSection(
+                '🌐 订阅与节点', this.createNodeSection(), true, 'collapse_nodes'
+            ));
 
             // 🔧 插件设置区（默认折叠）
             // 分隔线6
@@ -6082,6 +6093,24 @@ class BrowseController {
         if (tabNum === 1) this.loadUserTrustLevel();
 
         console.log(`切换到标签页 ${tabNum}`);
+    }
+
+    createNodeSection() {
+        const section = document.createElement('div');
+        section.innerHTML = `
+            <p style="font-size:12px; line-height:1.6; color:white; margin:4px 0 10px">
+                在扩展专页导入订阅并手动切换 Linux.do 节点。切换不会改变阅读冷却时间。
+            </p>
+            <button type="button" class="reveal-users-btn">打开节点切换 ↗</button>`;
+        section.querySelector('button').addEventListener('click', async event => {
+            if (!event.isTrusted) return;
+            try {
+                const result = await chrome.runtime.sendMessage({ type: 'AUTOLINUXDO_OPEN_NODES' });
+                if (result?.ok) return;
+            } catch {}
+            this.showNotification('请从扩展管理页打开小助手的“扩展选项”。');
+        });
+        return section;
     }
 
     createTabButton(tabId) {

@@ -19,7 +19,7 @@ Based on [huades/aotulinuxdo](https://github.com/huades/aotulinuxdo) 2.6.6.
 
 ## Requirements and Installation
 
-Use Google Chrome 111 or later and a signed-in Linux.do account.
+Use Chrome 111+ or a recent Chromium-based Edge. Account features require signing in to Linux.do.
 
 1. Click **Code → Download ZIP** in this repository and extract it to a permanent folder.
 2. Open `chrome://extensions/` in Chrome.
@@ -56,6 +56,20 @@ When new data is required, the extension reuses a [Connect account page](https:/
 
 Existing tabs, tabs activated by the user, and tabs navigated elsewhere are preserved. Sign-in, verification and read failures leave the page available for troubleshooting. Valid cached data renders immediately; automatic reading navigation does not reopen Connect.
 
+## Site proxy in 2.7.0
+
+Open **Extension options** from the browser’s extension manager even if the forum is unavailable. The helper also links to this page from the **节点** tab or the collapsible section. Disable older copies of the extension before loading this fork.
+
+1. Enter the final HTTPS subscription URL and authorize its host. The importer accepts Clash YAML, JSON, newline-separated links and Base64 link lists, up to 2 MiB and 2,000 distinct nodes. It omits cookies and rejects redirects.
+2. Select an unauthenticated HTTP, HTTPS, SOCKS4 or SOCKS5 proxy and confirm. For authenticated or encrypted nodes such as SS, VMess, VLESS or Trojan, select the node in a local client and enter its HTTP or SOCKS5 listener port on `127.0.0.1`. Node selection is manual and leaves reading cooldowns intact.
+3. Reopen the forum. A saved rule does not guarantee that the selected endpoint is reachable. **恢复原设置** clears this extension’s rule. Clearing the list preserves the rule.
+
+**Scope**. The regular profile routes linux.do and its subdomains through the selected endpoint. All other sites go direct, which may override a system proxy. Use a separate browser profile if other sites require that proxy. Incognito windows do not inherit the rule. The extension declines to replace fixed proxies, other PAC scripts, auto-detection or settings controlled by another extension or policy.
+
+The extension stores only node metadata in session storage. The active proxy address and port persist in browser settings until the rule is cleared. Subscription URLs, raw responses and credential fields are not saved by the extension.
+
+Run `node tests/test-read-guard.js .` and `node --test tests/test-nodes.js` with Node.js 22 for offline regression tests.
+
 ## Troubleshooting
 
 - **403, sign-in or verification required:** Open the preserved Connect tab, finish sign-in or verification with the same account as the forum, then refresh the helper's account panel. Verification is not bypassed.
@@ -66,7 +80,7 @@ Existing tabs, tabs activated by the user, and tabs navigated elsewhere are pres
 
 ## Permissions and Structure
 
-`storage` saves settings and state. Site access is limited to `linux.do`, `idcflare.com` and `connect.linux.do`. Connect snapshots pass through internal extension messages; no cloud sync, leaderboard or additional account service is integrated.
+`storage` holds session data. Default host permissions cover `linux.do`, `idcflare.com` and `connect.linux.do`. The extension requests the subscription’s HTTPS host on demand and releases newly granted access after fetching. The required `proxy` permission enables manual routing after confirmation. The bundled browser build of `js-yaml@4.3.3` is distributed under its [MIT license](lib/js-yaml.LICENSE).
 
 ```text
 background/service-worker.js  Background requests and temporary tab lifecycle

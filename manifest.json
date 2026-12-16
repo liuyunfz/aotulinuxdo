@@ -1,16 +1,21 @@
 {
   "manifest_version": 3,
   "name": "linux.do 小助手（本地增强版）",
-  "version": "2.6.7",
-  "description": "linux.do 本地阅读助手；账户浏览帖子数按近 100 日统计，并仅在开始、结束或手动点击时更新。",
+  "version": "2.7.0",
+  "description": "linux.do 阅读助手，支持阅读进度校验、限流暂停、账号统计与订阅节点管理。",
   "permissions": [
-    "storage"
+    "storage",
+    "proxy"
   ],
   "host_permissions": [
     "https://linux.do/*",
     "https://idcflare.com/*",
     "https://connect.linux.do/*"
   ],
+  "optional_host_permissions": [
+    "https://*/*"
+  ],
+  "options_page": "options/nodes.html",
   "background": {
     "service_worker": "background/service-worker.js"
   },
