@@ -4,7 +4,7 @@ const Routing = globalThis.browser?.proxy?.onRequest ? SiteProxy : (() => {
   const pacNames = { http: 'PROXY', https: 'HTTPS', socks4: 'SOCKS4', socks5: 'SOCKS5' };
   const ports = { http: 80, https: 443, socks4: 1080, socks5: 1080 };
   const scope = 'regular_only';
-  const marker = '// linuxdo-site-v1 ';
+  const marker = '// linuxdo-site-v2 ';
   const unsupported = '无法完整保留现有代理规则，未覆盖原设置。';
 
   function directive(node) {
@@ -69,7 +69,12 @@ const Routing = globalThis.browser?.proxy?.onRequest ? SiteProxy : (() => {
     return `${source}
 function FindProxyForURL(url, host) {
   host = host.toLowerCase();
-  if (host === "linux.do" || host === "linux.do.") return ${JSON.stringify(target)};
+  var name = host.charAt(host.length - 1) === "." ? host.slice(0, -1) : host;
+  var domains = ${JSON.stringify(LinuxDoSites.domains)};
+  for (var j = 0; j < domains.length; j++) {
+    var domain = domains[j];
+    if (name === domain || name.slice(-domain.length - 1) === "." + domain) return ${JSON.stringify(target)};
+  }
   ${tail}
 }`;
   }

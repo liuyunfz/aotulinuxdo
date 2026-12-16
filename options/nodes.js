@@ -20,7 +20,7 @@ function canApply() {
 }
 
 function baseline() {
-  if (route.perRequest) return 'Firefox 仅对 https://linux.do 的请求选择代理，不改写浏览器代理设置。';
+  if (route.perRequest) return 'Firefox 仅处理 Linux.do 及静态资源域名的 HTTPS 请求，不改写全局代理设置。';
   if (route.system || route.base?.confirmedDirect) return '仅在系统原本直连时使用。此规则不会跟随系统代理变化。';
   if (route.base?.direct) return '其他网站继续使用浏览器原有的直连设置。';
   return '其他网站继续使用原有固定代理及例外规则。';

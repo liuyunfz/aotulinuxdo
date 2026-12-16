@@ -56,7 +56,7 @@ When new data is required, the extension reuses a [Connect account page](https:/
 
 Existing tabs, tabs activated by the user, and tabs navigated elsewhere are preserved. Sign-in, verification and read failures leave the page available for troubleshooting. Valid cached data renders immediately; automatic reading navigation does not reopen Connect.
 
-## Site proxy in 2.7.1
+## Site proxy in 2.7.2
 
 Open **Extension options** from the browser’s extension manager even if the forum is unavailable. The helper also links to this page from the **节点** tab or the collapsible section. Disable older copies of the extension before loading this fork.
 
@@ -64,11 +64,11 @@ Open **Extension options** from the browser’s extension manager even if the fo
 2. Select an unauthenticated HTTP, HTTPS, SOCKS4 or SOCKS5 proxy and confirm. VLESS, Trojan, SS and VMess appear in the list as incompatible with direct browser connections. A local HTTP or SOCKS5 listener is optional. Node selection is manual and leaves reading cooldowns intact.
 3. Reopen the forum. A saved rule does not guarantee that the selected endpoint is reachable. **恢复原设置** clears this extension’s rule. Clearing the list preserves the rule.
 
-**Scope**. Only the exact host `linux.do` in regular windows uses the selected endpoint. Subdomains, including Connect, and other sites keep their previous routes. When upgrading, the helper releases its old 2.7.0 rule.
+**Scope**. Regular windows route `linux.do`, `ldstatic.com` and all their subdomains through the selected endpoint, including Connect and the image CDN. Other hosts retain their previous routes. After upgrading from 2.7.0 or 2.7.1, select a node again. The extension removes its earlier rules on upgrade.
 
 - Chrome and Edge preserve explicit direct connections or representable fixed proxies and domain exceptions. The extension declines to replace existing PAC scripts, automatic detection, unsupported bypass rules and settings controlled by other extensions or policy.
 - In system mode, the browser does not expose the underlying rules. The helper defaults to leaving the configuration alone. Only confirm direct mode if all traffic already goes direct. Restore before switching networks or enabling a system proxy. This temporary selection is cleared at browser startup.
-- The unsigned Firefox 140+ test package uses [proxy.onRequest](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/proxy/onRequest) for `https://linux.do/*` without replacing global proxy settings. Load its extracted manifest temporarily via `about:debugging#/runtime/this-firefox`. This build has not been tested in a live Firefox browser.
+- The unsigned Firefox 140+ test package uses [proxy.onRequest](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/proxy/onRequest) for HTTPS requests to both domain families without replacing global proxy settings. Load its extracted manifest temporarily via `about:debugging#/runtime/this-firefox`. This build has not been tested in a live Firefox browser.
 
 The extension stores node summaries in session storage. Chromium retains the selected proxy endpoint and original routing details in its PAC rule. Firefox saves the selected endpoint in local extension storage. Subscription URLs, raw responses and authentication fields are discarded.
 
@@ -86,7 +86,7 @@ Run `node tests/test-read-guard.js .` and `node --test tests/test-nodes.js` with
 
 ## Permissions and Structure
 
-`storage` holds session data. Default host permissions cover `linux.do`, `idcflare.com` and `connect.linux.do`. The extension requests the subscription’s HTTPS host on demand and releases newly granted access after fetching. The required `proxy` permission enables manual routing after confirmation. The bundled browser build of `js-yaml@4.3.3` is distributed under its [MIT license](lib/js-yaml.LICENSE).
+`storage` holds session data. Firefox also requests HTTPS access to the routed domains and their subdomains. Default Chromium host permissions cover `linux.do`, `idcflare.com` and `connect.linux.do`. The extension requests the subscription’s HTTPS host on demand and releases newly granted access after fetching. The required `proxy` permission enables manual routing after confirmation. The bundled browser build of `js-yaml@4.3.3` is distributed under its [MIT license](lib/js-yaml.LICENSE).
 
 ```text
 background/service-worker.js  Background requests and temporary tab lifecycle

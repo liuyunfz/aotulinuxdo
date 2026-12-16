@@ -1,3 +1,3 @@
 'use strict';
 
-browser.proxy.onRequest.addListener(SiteProxy.handle, { urls: ['https://linux.do/*'] });
+browser.proxy.onRequest.addListener(SiteProxy.handle, { urls: LinuxDoSites.patterns });

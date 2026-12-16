@@ -8,7 +8,7 @@ const path = require('node:path');
 
 function env() {
   const context = vm.createContext({ URL, URLSearchParams, TextDecoder, atob, AbortSignal, chrome: { runtime: {} } });
-  for (const file of ['lib/js-yaml.min.js', 'options/subscription.js', 'options/routing.js']) {
+  for (const file of ['lib/js-yaml.min.js', 'options/subscription.js', 'options/sites.js', 'options/routing.js']) {
     vm.runInContext(fs.readFileSync(path.join(__dirname, '..', file), 'utf8'), context);
   }
   return { ...vm.runInContext('({ Subscription, Routing })', context), context };
@@ -74,15 +74,15 @@ test('端口、服务器和协议严格校验，节点名称不成为脚本', ()
   assert.throws(() => Routing.pac({ ...node, host: 'host; DIRECT' }));
 });
 
-test('PAC 只匹配主域名，排除子域名和相似域名', () => {
+test('PAC 覆盖论坛、Connect 和静态资源的完整域名，排除相似域名', () => {
   const { Subscription, Routing } = env();
   for (const [scheme, prefix] of Object.entries({http:'PROXY',https:'HTTPS',socks4:'SOCKS4',socks5:'SOCKS5'})) {
     const node = Subscription.parse(scheme + '://node.example:8080')[0];
     const route = vm.runInNewContext(Routing.pac(node, {mode: 'direct'}) + '\nFindProxyForURL');
-    for (const host of ['linux.do', 'LINUX.DO.']) {
+    for (const host of ['linux.do', 'LINUX.DO.', 'connect.linux.do', 'A.B.LINUX.DO.', 'ldstatic.com', 'cdn3.ldstatic.com', 'CDN.X.LDSTATIC.COM.']) {
       assert.equal(route('', host), prefix + ' node.example:8080');
     }
-    for (const host of ['connect.linux.do', 'A.B.LINUX.DO.', 'evillinux.do', 'linux.do.example', 'idcflare.com', 'example.org', 'localhost']) {
+    for (const host of ['evillinux.do', 'notldstatic.com', 'cdn3.ldstatic.com.example', 'linux.do.example', 'idcflare.com', 'example.org', 'localhost']) {
       assert.equal(route('', host), 'DIRECT');
     }
   }
@@ -163,7 +163,7 @@ function compile(data) {
   return url => fn(url, new URL(url).hostname);
 }
 
-test('原有固定代理继续处理子域名和其他网站，包括旁路规则与 WebSocket', () => {
+test('论坛子域优先使用所选节点，外站保留固定代理、旁路规则与 WebSocket', () => {
   const { Subscription, Routing } = env();
   const node = Subscription.parse(sample)[0];
   const original = { mode: 'fixed_servers', rules: {
@@ -174,7 +174,10 @@ test('原有固定代理继续处理子域名和其他网站，包括旁路规�
   } };
   const route = compile(Routing.pac(node, original));
   assert.equal(route('https://linux.do/'), 'SOCKS5 node.example:1080');
-  assert.equal(route('https://connect.linux.do/'), 'HTTPS secure.example:443');
+  assert.equal(route('https://connect.linux.do/'), 'SOCKS5 node.example:1080');
+  assert.equal(route('wss://chat.linux.do/'), 'SOCKS5 node.example:1080');
+  assert.equal(route('https://cdn3.ldstatic.com/'), 'SOCKS5 node.example:1080');
+  assert.equal(route('https://idcflare.com/'), 'HTTPS secure.example:443');
   assert.equal(route('https://linux.do.example/'), 'HTTPS secure.example:443');
   assert.equal(route('http://example.org/'), 'PROXY old.example:3128');
   assert.equal(route('wss://example.org/'), 'SOCKS5 fallback.example:1080');
@@ -231,9 +234,12 @@ test('系统代理默认不可覆盖，临时直连确认和旧版升级只清�
   current.levelOfControl = 'controlled_by_this_extension';
   installed();
   assert.equal(current, initial);
+  current = {levelOfControl:'controlled_by_this_extension',value:{mode:'pac_script',pacScript:{data:'// linuxdo-site-v1 {}'}}};
+  installed();
+  assert.equal(current, initial);
 });
 
-test('Firefox 只注册主域 HTTPS 请求，未选中、无痕和其他站点保留原结果', async () => {
+test('Firefox 仅处理论坛和静态资源的 HTTPS 请求，未选中、无痕和其他站点保留原结果', async () => {
   const { context, Subscription } = env();
   let listener, urls, stored = {};
   context.browser = {
@@ -247,7 +253,7 @@ test('Firefox 只注册主域 HTTPS 请求，未选中、无痕和其他站点�
     vm.runInContext(fs.readFileSync(path.join(__dirname, '..', file), 'utf8'), context);
   }
   const api = vm.runInContext('SiteProxy', context);
-  assert.deepEqual([...urls], ['https://linux.do/*']);
+  assert.deepEqual([...urls], ['https://*.linux.do/*', 'https://*.ldstatic.com/*']);
   const request = { url: 'https://linux.do/latest' };
   assert.equal(await listener(request), undefined);
   await api.apply(Subscription.parse(sample)[0]);
@@ -256,7 +262,12 @@ test('Firefox 只注册主域 HTTPS 请求，未选中、无痕和其他站点�
     {type:'socks',host:'node.example',port:1080,proxyDNS:true},null
   ]);
   assert.equal(await listener({...request, incognito:true}), undefined);
-  assert.equal(await listener({url:'https://connect.linux.do/'}), undefined);
+  for (const host of ['connect.linux.do', 'cdn3.ldstatic.com', 'A.B.LINUX.DO.']) {
+    assert.deepEqual(await listener({url:'https://' + host + '/'}), await listener(request));
+  }
+  for (const url of ['https://evillinux.do/', 'https://linux.do.example/', 'https://badldstatic.com/', 'http://linux.do/']) {
+    assert.equal(await listener({url}), undefined);
+  }
   assert.equal(await listener({url:'https://example.org/'}), undefined);
   await api.clear();
   assert.equal(await listener(request), undefined);

@@ -16,8 +16,12 @@ def package(firefox):
     if firefox:
         files.append('background/gecko-proxy.js')
         manifest.pop('minimum_chrome_version')
+        # Firefox requires explicit host access for every proxy.onRequest filter.
+        manifest['host_permissions'] = [
+            'https://*.linux.do/*', 'https://*.ldstatic.com/*', 'https://idcflare.com/*'
+        ]
         manifest['background'] = {'scripts': [
-            'options/subscription.js', 'options/gecko.js',
+            'options/subscription.js', 'options/sites.js', 'options/gecko.js',
             'background/gecko-proxy.js', 'background/service-worker.js'
         ]}
         manifest['options_ui'] = {'page': manifest.pop('options_page'), 'open_in_tab': True}

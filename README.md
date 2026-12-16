@@ -30,7 +30,7 @@
 
 更新时替换本地源码，在扩展管理页点击 **重新加载**，再刷新论坛页面。无需 Node.js、API Key 或手动修改配置文件。
 
-## 2.7.1 节点切换
+## 2.7.2 节点切换
 
 **首次访问**　如果还打不开论坛，在浏览器扩展管理页进入小助手的「详细信息 → 扩展选项」。论坛内也可从「节点」标签或「订阅与节点」折叠栏进入。加载本分支时，请先停用旧版，避免两个助手同时运行。
 
@@ -39,9 +39,11 @@
 3. **VLESS、Trojan、SS 和 VMess 仅可识别，纯扩展无法直连。** 这些节点会显示「协议不支持直连」。勾选「仅可直接使用」可隐藏它们。使用可直连的节点无需安装本地组件。已有本机 HTTP 或 SOCKS5 代理时，也可选填其监听端口。
 4. 点击「恢复原设置」即可撤销本扩展的规则。切换、清空列表和重新打开页面均不会提前结束阅读冷却，也不会根据网络错误自动切换节点。
 
-### 只有 linux.do 主域名使用所选节点
+### Linux.do 域名与图片资源共用所选节点
 
-普通窗口中的 `connect.linux.do`、其他子域名及外站保留原有路径。无痕窗口不应用新规则。升级时助手尝试清除 2.7.0 遗留的强制直连规则。如仍看到旧规则提示，请点「恢复原设置」，再选节点。
+普通窗口内，`linux.do`、`ldstatic.com` 及其所有子域名使用同一节点，包括 `connect.linux.do` 和图片域名 `cdn3.ldstatic.com`。按目标主机名分流，其他页面请求这些域名时也会使用该节点。外站（包括 `idcflare.com`）保留原有路径。无痕窗口不应用新规则。升级时助手会撤销本扩展的 2.7.0 和 2.7.1 旧规则，请重新选择节点。
+
+**为什么没有内置 Wasm 内核？** [扩展安全策略](https://developer.chrome.com/docs/extensions/reference/manifest/content-security-policy)允许按需启用 WebAssembly，但 [Direct Sockets](https://developer.chrome.com/docs/iwa/direct-sockets) 面向隔离式 Web 应用。普通扩展无法监听本地 TCP 代理端口，也不能把浏览器代理配置指向一个 Wasm 函数。仅编译 sing-box 或 Xray 无法补齐这两个环节。
 
 | 原代理配置 | Chrome / Edge 行为 |
 | --- | --- |
@@ -52,7 +54,7 @@
 
 [Chrome 的代理接口](https://developer.chrome.com/docs/extensions/reference/api/proxy) 使用整份配置，不能在 PAC 中将其余请求交回系统解析。固定规则支持常见域名、前导通配符和 `<local>`。遇到 CIDR、端口或协议限制等无法完整复制的例外时不应用。
 
-**Firefox 140+ 测试包** 使用 [proxy.onRequest](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/proxy/onRequest) 单独处理 `https://linux.do/*`，无需改动全局代理配置。可在 `about:debugging#/runtime/this-firefox` 中临时加载解压后的 Firefox 包中的 `manifest.json`。该包未签名，尚未在 Firefox 实机验证。请允许扩展访问 Linux.do。
+**Firefox 140+ 测试包** 使用 [proxy.onRequest](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/proxy/onRequest) 处理上述两个域名及其子域名的 HTTPS 请求，无需改动全局代理配置。可在 `about:debugging#/runtime/this-firefox` 中临时加载解压后的 Firefox 包中的 `manifest.json`。该包未签名，尚未在 Firefox 实机验证。请允许扩展访问两个域名及其子域名。
 
 **隐私**　只在扩展选项页输入订阅地址。订阅请求不携带 Cookie，不跟随重定向。扩展不保存订阅地址、响应原文和认证字段，只在 `chrome.storage.session` 中缓存名称、协议、主机、端口与兼容性标记。关闭浏览器后列表清空。Chrome / Edge 会在 PAC 中保留所选端点和原代理规则。Firefox 将所选端点保存在扩展本地存储中。点击「恢复原设置」可移除所选端点。请勿将含令牌的链接或包含隐私信息的节点名称发到公开仓库。
 
@@ -93,14 +95,15 @@ Lv0/Lv1 账户条件使用论坛累计统计；Lv2+ 使用 Connect 条件。只�
 
 ## 权限与目录
 
-- `storage` 用于节点列表等状态。默认站点权限为 `linux.do`、`idcflare.com` 和 `connect.linux.do`。
+- `storage` 用于节点列表等状态。Chromium 默认站点权限为 `linux.do`、`idcflare.com` 和 `connect.linux.do`。Firefox 逐请求分流需要额外覆盖 `*.linux.do` 和 `*.ldstatic.com` 的 HTTPS 权限。
 - [代理权限](https://developer.chrome.com/docs/extensions/reference/api/proxy) `proxy` 在安装时声明，仅在确认后写入规则。[可选站点授权](https://developer.chrome.com/docs/extensions/reference/api/permissions) 范围为 HTTPS，获取订阅时只向浏览器请求当前域名，完成后释放本次新增的授权。
 - YAML 解析器为 npm 包 `js-yaml@4.3.3` 的浏览器发行版，移除了源映射引用。[MIT 许可](lib/js-yaml.LICENSE)。
 
 ```text
 options/nodes.html            节点切换与本地代理入口
 options/subscription.js       获取订阅、解析与筛选元数据
-options/routing.js            Chromium 主域名分流与原代理规则保留
+options/sites.js              站点域名与静态资源范围
+options/routing.js            Chromium 域名分流与原代理规则保留
 options/gecko.js              Firefox 逐请求分流
 background/proxy-migration.js 清理旧版规则
 background/service-worker.js  后台请求与临时标签管理

@@ -23,7 +23,8 @@ const SiteProxy = (() => {
   }
 
   async function handle(request) {
-    if (request.incognito || new URL(request.url).hostname !== 'linux.do') return undefined;
+    const url = new URL(request.url);
+    if (request.incognito || url.protocol !== 'https:' || !LinuxDoSites.matches(url.hostname)) return undefined;
     const node = await selected();
     if (!node) return undefined;
     const type = node.type === 'socks5' ? 'socks' : node.type;
@@ -35,10 +36,10 @@ const SiteProxy = (() => {
 
   async function status() {
     const node = await selected();
-    const available = await browser.permissions.contains({ origins: ['https://linux.do/*'] });
+    const available = await browser.permissions.contains({ origins: LinuxDoSites.patterns });
     return {
       available, owned: !!node, active: node ? directive(node) : null, perRequest: true,
-      reason: available ? '' : '请在扩展权限中允许访问 https://linux.do。'
+      reason: available ? '' : '请允许扩展访问 linux.do 和 ldstatic.com 及其子域名。'
     };
   }
 
