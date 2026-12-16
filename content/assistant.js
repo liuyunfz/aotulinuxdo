@@ -1908,6 +1908,17 @@ class BrowseController {
         this.checkIpRateLimitStatus();
         this.detectIpRateLimit();
 
+        // 阅读接口守卫：依赖 page-hook.js 在页面主世界观测 /topics/timings 的真实响应
+        this.readGuardPaused = false;
+        this.readGuardResumeTimer = null;
+        this.readGuardCountdownTimer = null;
+        this.readGuard = typeof window.AotuReadGuard === 'function'
+            ? new window.AotuReadGuard({
+                baseUrl: BASE_URL,
+                onBlock: status => this.handleReadGuardBlock(status)
+            })
+            : null;
+
         this.setupButton();
         // 根据当前布局和激活状态决定是否加载账号信息
         if (this.autoRunning) this.startReadingTimer(true);
@@ -1918,9 +1929,11 @@ class BrowseController {
         this.initOnlyOwnerView();
         this.initTopicCreatedTimeEnhancer();
 
+        const readGuardDeferred = this.restoreReadGuardPause();
+
         if (!this.firstUseChecked) {
             this.handleFirstUse();
-        } else if (this.autoRunning) {
+        } else if (this.autoRunning && !readGuardDeferred) {
             // 先加载阅读历史，再根据当前页面恢复阅读
             this.loadUserReadHistory().then(() => {
                 this.resumeHomeClickReading();
@@ -1930,8 +1943,7 @@ class BrowseController {
             this.loadUserReadHistory();
         }
 
-        // 启动导航守护程序 - 防止卡住
-        this.startNavigationGuard();
+        if (!readGuardDeferred) this.startNavigationGuard();
 
         // 初始化用户信息助手 - 默认启用，让每个窗口独立工作
         this.userInfoHelper = new UserInfoHelper();
@@ -4349,7 +4361,7 @@ class BrowseController {
         header.innerHTML = `
             <span class="panel-title">${this.t('panelTitle')}</span>
             <div class="panel-controls">
-                <a class="panel-control-btn repository-link" href="https://github.com/huades/aotulinuxdo" target="_blank" rel="noopener noreferrer" aria-label="GitHub repository" title="GitHub repository"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .75a11.25 11.25 0 0 0-3.558 21.922c.563.105.768-.244.768-.542 0-.267-.01-.975-.015-1.914-3.13.68-3.79-1.508-3.79-1.508-.512-1.3-1.25-1.646-1.25-1.646-1.022-.699.077-.685.077-.685 1.13.08 1.724 1.16 1.724 1.16 1.005 1.722 2.637 1.225 3.28.937.103-.729.393-1.226.715-1.508-2.499-.284-5.126-1.25-5.126-5.568 0-1.23.44-2.234 1.16-3.022-.116-.285-.503-1.43.11-2.98 0 0 .945-.303 3.094 1.155A10.8 10.8 0 0 1 12 6.173c.956.004 1.92.129 2.82.378 2.148-1.458 3.091-1.155 3.091-1.155.615 1.55.228 2.695.113 2.98.722.788 1.158 1.792 1.158 3.022 0 4.33-2.632 5.28-5.14 5.559.405.35.766 1.042.766 2.1 0 1.517-.014 2.742-.014 3.114 0 .3.203.652.774.541A11.25 11.25 0 0 0 12 .75Z"/></svg></a>
+                <a class="panel-control-btn repository-link" href="https://github.com/liuyunfz/aotulinuxdo" target="_blank" rel="noopener noreferrer" aria-label="GitHub repository" title="GitHub repository"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .75a11.25 11.25 0 0 0-3.558 21.922c.563.105.768-.244.768-.542 0-.267-.01-.975-.015-1.914-3.13.68-3.79-1.508-3.79-1.508-.512-1.3-1.25-1.646-1.25-1.646-1.022-.699.077-.685.077-.685 1.13.08 1.724 1.16 1.724 1.16 1.005 1.722 2.637 1.225 3.28.937.103-.729.393-1.226.715-1.508-2.499-.284-5.126-1.25-5.126-5.568 0-1.23.44-2.234 1.16-3.022-.116-.285-.503-1.43.11-2.98 0 0 .945-.303 3.094 1.155A10.8 10.8 0 0 1 12 6.173c.956.004 1.92.129 2.82.378 2.148-1.458 3.091-1.155 3.091-1.155.615 1.55.228 2.695.113 2.98.722.788 1.158 1.792 1.158 3.022 0 4.33-2.632 5.28-5.14 5.559.405.35.766 1.042.766 2.1 0 1.517-.014 2.742-.014 3.114 0 .3.203.652.774.541A11.25 11.25 0 0 0 12 .75Z"/></svg></a>
                 <button class="panel-control-btn layout-toggle-btn" title="${layoutTitle}">${layoutIcon}</button>
                 <button class="panel-control-btn minimize-btn" title="${this.t('minimize')}">─</button>
             </div>
@@ -6455,6 +6467,137 @@ class BrowseController {
             clearInterval(this.ipRateLimitCheckInterval);
             this.ipRateLimitCheckInterval = null;
             console.log('[IP限流] 恢复检测定时器已停止');
+        }
+    }
+
+    // ========== 阅读接口限流守卫 ==========
+    clearReadGuardTimers() {
+        clearTimeout(this.readGuardResumeTimer);
+        clearInterval(this.readGuardCountdownTimer);
+        this.readGuardResumeTimer = null;
+        this.readGuardCountdownTimer = null;
+    }
+
+    setButtonState(running) {
+        if (!this.button) return;
+        this.button.innerHTML = running
+            ? `<span class="btn-icon">⏸</span><span class="btn-text">${this.t('stopReading')}</span>`
+            : `<span class="btn-icon">▶</span><span class="btn-text">${this.t('startReading')}</span>`;
+        this.button.classList.toggle('running', !!running);
+    }
+
+    // 页面加载时恢复冷却状态（冷却期间页面可能被刷新或跳转）
+    restoreReadGuardPause() {
+        if (!this.readGuard) return false;
+        const wasPaused = this.getSessionStorage('readGuardPaused', false);
+        const status = this.readGuard.getStatus();
+
+        if (status.blocked && (this.autoRunning || wasPaused)) {
+            this.enterReadGuardPause(status, { silent: wasPaused });
+            return true;
+        }
+        if (wasPaused && !status.blocked) {
+            // 冷却在页面重载期间已结束
+            this.readGuardPaused = true;
+            setTimeout(() => void this.resumeAfterReadGuard(), 1500);
+            return true;
+        }
+        return false;
+    }
+
+    handleReadGuardBlock(status) {
+        console.warn('[阅读守卫] 触发暂停', status);
+        if (!this.autoRunning && !this.readGuardPaused) {
+            // 未在自动阅读（手动浏览）时只提示，状态已被守卫记录，冷却内不允许启动
+            this.showNotification(`⚠️ ${status.reasonText}`);
+            return;
+        }
+        this.enterReadGuardPause(status);
+    }
+
+    enterReadGuardPause(status, { silent = false } = {}) {
+        this.clearReadGuardTimers();
+        this.stopScrolling();
+        this.stopNavigationGuard();
+        if (this.navigationTimeout) {
+            clearTimeout(this.navigationTimeout);
+            this.navigationTimeout = null;
+        }
+        if (this.autoRunning) {
+            this.autoRunning = false;
+            this.stopReadingTimer();
+            this.setSessionStorage('autoRunning', false);
+        }
+
+        if (status.manualOnly) {
+            this.readGuardPaused = false;
+            this.setSessionStorage('readGuardPaused', false);
+            this.setButtonState(false);
+            const tip = status.reason === 'challenge'
+                ? '请在当前页面完成验证（不要关闭页面），然后再点击开始阅读'
+                : '已连续多次触发限流，自动恢复已关闭，请稍后手动开始';
+            this.showNotification(`⛔ ${status.reasonText}，自动阅读已停止\n${tip}`);
+            return;
+        }
+
+        this.readGuardPaused = true;
+        this.setSessionStorage('readGuardPaused', true);
+
+        if (!silent) {
+            const resumeAt = new Date(status.blockedUntil).toLocaleTimeString();
+            const hint = status.detail?.hint ? `\n${status.detail.hint}` : '';
+            this.showNotification(`⏳ ${status.reasonText}\n已暂停，预计 ${resumeAt} 自动恢复（点击按钮可取消）${hint}`);
+        }
+
+        const renderCountdown = () => {
+            const remaining = this.readGuard?.getStatus().remainingMs || 0;
+            if (this.button) {
+                this.button.innerHTML = `<span class="btn-icon">⏳</span><span class="btn-text">冷却 ${this.formatReadingElapsed(remaining)}</span>`;
+                this.button.classList.remove('running');
+            }
+        };
+        renderCountdown();
+        this.readGuardCountdownTimer = setInterval(renderCountdown, 1000);
+        this.readGuardResumeTimer = setTimeout(
+            () => void this.resumeAfterReadGuard(),
+            Math.min(2147483647, Math.max(1000, status.remainingMs + 500))
+        );
+    }
+
+    async resumeAfterReadGuard() {
+        this.clearReadGuardTimers();
+        if (!this.readGuardPaused || !this.readGuard) return;
+
+        const status = this.readGuard.getStatus();
+        if (status.blocked) {
+            this.enterReadGuardPause(status, { silent: true });
+            return;
+        }
+
+        this.readGuardPaused = false;
+        this.setSessionStorage('readGuardPaused', false);
+        this.autoRunning = true;
+        this.setSessionStorage('autoRunning', true);
+        this.readingStartedAt = Date.now() - (this.lastReadingElapsedMs || 0);
+        this.startReadingTimer(true);
+        this.setButtonState(true);
+        this.startNavigationGuard();
+        this.showNotification('✅ 冷却结束，恢复自动阅读');
+
+        // 先把暂停期间 Discourse 排队未发的阅读记录送出；若再次被限流，onBlock 会重新进入冷却
+        await this.readGuard.drain();
+        if (!this.autoRunning || this.readGuardPaused) return;
+
+        this.isTopicPage = window.location.pathname.includes('/t/topic/');
+        if (this.isTopicPage) {
+            if (Utils.isAtBottom()) {
+                await this.navigateNextTopic();
+            } else {
+                this.startScrolling();
+            }
+        } else {
+            await this.loadUserReadHistory();
+            await this.resumeHomeClickReading();
         }
     }
 
@@ -8839,9 +8982,25 @@ class BrowseController {
     }
 
     async handleButtonClick() {
+        if (this.readGuardPaused) {
+            // 冷却倒计时中点击 = 取消自动恢复
+            this.stopAutoReading();
+            this.showNotification('已取消限流冷却后的自动恢复');
+            return;
+        }
         if (this.isScrolling || this.autoRunning) {
             this.stopAutoReading();
         } else {
+            // 阅读接口仍在冷却中时不启动；需人工处理的状态（如已完成 CF 验证）由手动开始清除
+            if (this.readGuard) {
+                const status = this.readGuard.resetForManualStart();
+                if (status.blocked) {
+                    const minutes = Math.ceil(status.remainingMs / 60000);
+                    this.showNotification(`${status.reasonText}，请约 ${minutes} 分钟后再开始阅读`);
+                    return;
+                }
+            }
+
             // 阅读限制按“今日已读”计算，达到当天目标后不再启动。
             if (this.stopAfterReadEnabled && this.todayReadCount >= this.stopAfterReadCount) {
                 console.log(`[阅读限制] 今日已读已达到目标 (${this.todayReadCount}/${this.stopAfterReadCount})`);
@@ -8873,7 +9032,8 @@ class BrowseController {
                 this.startReadingInFlight = false;
             }
 
-            // 开启自动阅读
+            // 同步账号数据时也可能收到限流响应。
+            if (this.readGuard?.isBlocked()) return;
             this.autoRunning = true;
             this.currentSessionReadCount = 0;
             this.lastCountedTopicId = null;
@@ -9526,7 +9686,20 @@ class BrowseController {
         // 只有真正读完当前帖子时才计数；从列表页首次进入帖子不计入已读数
         const currentMatch = window.location.pathname.match(/\/t\/topic\/(\d+)/);
         const currentTopicId = currentMatch?.[1] || null;
-        if (currentTopicId && this.lastCountedTopicId !== currentTopicId) {
+
+        // 离开前：冲刷 Discourse 阅读队列，确认未被限流，并校验服务端是否真正计入。
+        // 返回首页是整页跳转，队列中尚未发出的 timings 会随页面卸载丢失。
+        let readVerdict = null;
+        if (currentTopicId && this.readGuard) {
+            readVerdict = await this.readGuard.beforeLeaveTopic(currentTopicId);
+            if (!this.autoRunning || !readVerdict.proceed) return;
+            if (readVerdict.effective === false) {
+                console.warn(`[阅读守卫] 帖子 ${currentTopicId} 的阅读未被计入 (${readVerdict.reason})，不记为已读`, readVerdict);
+            }
+        }
+        const countable = readVerdict?.effective !== false;
+
+        if (currentTopicId && this.lastCountedTopicId !== currentTopicId && countable) {
             await this.saveUserReadHistory(currentTopicId);
             const countedToday = this.incrementTodayReadCount(currentTopicId);
             if (countedToday) this.currentSessionReadCount++;
@@ -9568,6 +9741,9 @@ class BrowseController {
     // 停止自动阅读的统一方法
     stopAutoReading() {
         const wasAutoRunning = this.autoRunning || this.isScrolling;
+        this.clearReadGuardTimers();
+        this.readGuardPaused = false;
+        this.setSessionStorage('readGuardPaused', false);
         this.stopScrolling();
         this.stopNavigationGuard();
         this.autoRunning = false;

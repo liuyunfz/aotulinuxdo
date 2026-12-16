@@ -1,0 +1,405 @@
+// 运行在扩展隔离世界。接收 page-hook.js 转发的阅读接口观测结果，
+// 判断“阅读增量是否真的生效”，并在限流 / 挑战 / 无效阅读时给出暂停决策。
+(() => {
+  'use strict';
+
+  const HOOK_SOURCE = 'aotulinuxdo-page-hook';
+  const GUARD_SOURCE = 'aotulinuxdo-read-guard';
+  const STATE_KEY = 'autolinuxdo_read_guard_v1';
+
+  const SECOND = 1000;
+  const MINUTE = 60 * SECOND;
+
+  const DEFAULTS = Object.freeze({
+    // 429 未给出 Retry-After 时的保底冷却
+    rateLimitFallbackMs: 10 * MINUTE,
+    // 冷却结束后 STREAK_WINDOW 内再次被限流，视为连续限流并指数退避
+    streakWindowMs: 20 * MINUTE,
+    streakBaseMs: 2 * MINUTE,
+    maxCooldownMs: 60 * MINUTE,
+    // 连续多少帖没有任何成功的 timings 才判定为“无效阅读”
+    noEffectTopicLimit: 3,
+    noEffectCooldownMs: 5 * MINUTE,
+    // 连续多少帖服务端 last_read_post_number 未推进才判定为“静默限流”
+    silentFailLimit: 2,
+    silentCooldownMs: 10 * MINUTE,
+    // timings 连续 5xx / 网络错误次数
+    serverErrorLimit: 3,
+    serverErrorCooldownMs: 2 * MINUTE,
+    // 连续触发多少次自动冷却后放弃自动恢复，交给用户
+    maxAutoResumeStreak: 5,
+    drainTimeoutMs: 8 * SECOND,
+    verifyTimeoutMs: 10 * SECOND
+  });
+
+  // 只有全局限流（按 IP / 用户）会影响所有请求；其它 429（例如点赞次数）不应停止阅读
+  const GLOBAL_LIMIT_CODE_RE = /^(ip|id|user|global)[_-]/i;
+
+  const REASON_TEXT = Object.freeze({
+    rate_limit: '阅读接口被限流（429）',
+    global_rate_limit: '站点全局限流（429）',
+    challenge: 'Cloudflare 人机验证',
+    silent_throttle: '阅读未被服务端计入（疑似静默限流）',
+    no_effect: '连续多帖没有成功上报阅读',
+    server_error: '阅读接口连续出错'
+  });
+
+  const now = () => Date.now();
+  const jitter = (ms, ratio = 0.1) => Math.round(ms + ms * ratio * Math.random());
+
+  function retrySeconds(value) {
+    if (!value) return 0;
+    const seconds = /^\d+$/.test(value) ? Number(value) : (Date.parse(value) - now()) / SECOND;
+    return Number.isFinite(seconds) && seconds > 0 ? seconds : 0;
+  }
+
+  class ReadGuard {
+    constructor(options = {}) {
+      this.options = { ...DEFAULTS, ...(options.config || {}) };
+      this.onBlock = typeof options.onBlock === 'function' ? options.onBlock : () => {};
+      this.onEvent = typeof options.onEvent === 'function' ? options.onEvent : () => {};
+      this.fetchImpl = options.fetch || ((...args) => fetch(...args));
+      this.baseUrl = options.baseUrl || window.location.origin;
+      this.verifyEnabled = options.verifyEnabled !== false;
+
+      this.topicStats = new Map();
+      this.pendingReplies = new Map();
+      this.serverErrorCount = 0;
+      this.hookSeen = false;
+      this.state = this.loadState();
+
+      // 同源标签页同步暂停，避免其它已打开的页面继续自动阅读。
+      this._onStorage = event => {
+        if (event.key !== STATE_KEY) return;
+        const shared = this.loadState();
+        if (shared.blockedUntil <= now() && !shared.manualOnly) return;
+        if (shared.blockedUntil <= this.state.blockedUntil && !shared.manualOnly) return;
+        shared.blockedUntil = Math.max(shared.blockedUntil, this.state.blockedUntil);
+        shared.manualOnly ||= this.state.manualOnly;
+        this.state = shared;
+        this.onBlock(this.getStatus());
+      };
+      window.addEventListener('storage', this._onStorage);
+      this._onMessage = event => this.handleMessage(event);
+      window.addEventListener('message', this._onMessage);
+    }
+
+    // ---------- 持久化 ----------
+    loadState() {
+      const empty = {
+        blockedUntil: 0,
+        reason: null,
+        detail: null,
+        manualOnly: false,
+        streak: 0,
+        lastBlockEndsAt: 0,
+        noEffectStreak: 0,
+        silentFailStreak: 0,
+        history: []
+      };
+      try {
+        const raw = localStorage.getItem(STATE_KEY);
+        return raw ? { ...empty, ...JSON.parse(raw) } : empty;
+      } catch (_) {
+        return empty;
+      }
+    }
+
+    saveState() {
+      try {
+        this.state.history = (this.state.history || []).slice(-20);
+        localStorage.setItem(STATE_KEY, JSON.stringify(this.state));
+      } catch (_) {}
+    }
+
+    // ---------- 状态查询 ----------
+    getStatus() {
+      const remainingMs = Math.max(0, (this.state.blockedUntil || 0) - now());
+      const blocked = this.state.manualOnly || remainingMs > 0;
+      return {
+        blocked,
+        reason: blocked ? this.state.reason : null,
+        reasonText: blocked ? (REASON_TEXT[this.state.reason] || this.state.reason) : null,
+        remainingMs,
+        blockedUntil: this.state.blockedUntil || 0,
+        manualOnly: !!this.state.manualOnly,
+        autoResume: blocked && !this.state.manualOnly,
+        streak: this.state.streak,
+        detail: this.state.detail,
+        hookSeen: this.hookSeen
+      };
+    }
+
+    isBlocked() {
+      return this.getStatus().blocked;
+    }
+
+    // 用户手动开始时调用：清除需要人工处理的状态（例如已完成 CF 验证）。
+    // 正在倒计时的 429 冷却不会被清除，返回剩余状态供调用方提示。
+    resetForManualStart() {
+      if (this.state.blockedUntil <= now()) {
+        this.state.manualOnly = false;
+        this.state.blockedUntil = 0;
+        this.state.reason = null;
+        this.state.detail = null;
+        this.state.noEffectStreak = 0;
+        this.state.silentFailStreak = 0;
+        this.saveState();
+      }
+      return this.getStatus();
+    }
+
+    // ---------- 判定 ----------
+    block(reason, { waitMs = null, manualOnly = false, detail = null } = {}) {
+      const t = now();
+      const current = this.getStatus();
+
+      // 冷却结束后不久又被限流 → 连续限流
+      const isRepeat = this.state.lastBlockEndsAt && t - this.state.lastBlockEndsAt < this.options.streakWindowMs;
+      const streak = current.blocked ? this.state.streak : (isRepeat ? this.state.streak + 1 : 1);
+
+      let cooldown = 0;
+      if (!manualOnly) {
+        const base = waitMs && waitMs > 0 ? waitMs + 3 * SECOND : this.defaultCooldown(reason);
+        const escalated = streak > 1
+          ? Math.min(this.options.maxCooldownMs, this.options.streakBaseMs * 2 ** (streak - 2))
+          : 0;
+        // 本地退避上限不能截短服务器指定的等待时间。
+        cooldown = Math.max(base, Math.min(this.options.maxCooldownMs, jitter(Math.max(base, escalated))));
+      }
+
+      const giveUp = !manualOnly && streak >= this.options.maxAutoResumeStreak;
+      const blockedUntil = Math.max(this.state.blockedUntil || 0, manualOnly ? 0 : t + cooldown);
+      this.state = {
+        ...this.state,
+        reason,
+        detail,
+        manualOnly: this.state.manualOnly || manualOnly || giveUp,
+        blockedUntil,
+        streak,
+        lastBlockEndsAt: blockedUntil || t
+      };
+      this.state.history = [...this.state.history, { at: t, reason, cooldown, streak, detail }];
+      this.saveState();
+
+      const status = { ...this.getStatus(), gaveUp: giveUp };
+      // 已处于同一冷却中的重复 429 只延长时间，不重复通知
+      if (!current.blocked || current.reason !== reason || status.manualOnly !== current.manualOnly) {
+        this.onBlock(status);
+      }
+      return status;
+    }
+
+    defaultCooldown(reason) {
+      switch (reason) {
+        case 'silent_throttle': return this.options.silentCooldownMs;
+        case 'no_effect': return this.options.noEffectCooldownMs;
+        case 'server_error': return this.options.serverErrorCooldownMs;
+        default: return this.options.rateLimitFallbackMs;
+      }
+    }
+
+    getTopicStats(topicId) {
+      const key = String(topicId);
+      if (!this.topicStats.has(key)) {
+        this.topicStats.set(key, { ok: 0, failed: 0, rateLimited: 0, maxOkPost: 0, okPostCount: 0, lastStatus: null });
+      }
+      return this.topicStats.get(key);
+    }
+
+    handleMessage(event) {
+      if (event.source !== window) return;
+      const data = event.data;
+      if (!data || data.source !== HOOK_SOURCE) return;
+      this.hookSeen = true;
+
+      if (data.id && this.pendingReplies.has(data.id)) {
+        const resolve = this.pendingReplies.get(data.id);
+        this.pendingReplies.delete(data.id);
+        resolve(data);
+        return;
+      }
+      if (data.type === 'request') this.handleRequest(data);
+    }
+
+    handleRequest(r) {
+      this.onEvent(r);
+      const waitSeconds = Math.max(retrySeconds(r.retryAfter), Number(r.waitSeconds) || 0);
+      const waitMs = waitSeconds ? waitSeconds * SECOND : null;
+      const detail = {
+        path: r.path,
+        status: r.status,
+        retryAfter: r.retryAfter || null,
+        waitSeconds: r.waitSeconds || null,
+        errorCode: r.errorCode || null,
+        topicId: r.topicId || null
+      };
+
+      if (r.status === 403 && r.cfMitigated) {
+        this.block('challenge', { manualOnly: true, detail });
+        return;
+      }
+
+      if (r.kind !== 'timings') {
+        if (r.status === 429 && GLOBAL_LIMIT_CODE_RE.test(r.errorCode || '')) {
+          this.block('global_rate_limit', { waitMs, detail });
+        }
+        return;
+      }
+
+      const stats = r.topicId ? this.getTopicStats(r.topicId) : null;
+      if (stats) stats.lastStatus = r.status;
+
+      if (r.status >= 200 && r.status < 300) {
+        this.serverErrorCount = 0;
+        if (stats) {
+          stats.ok += 1;
+          stats.okPostCount += (r.postNumbers || []).length;
+          stats.maxOkPost = Math.max(stats.maxOkPost, ...(r.postNumbers || [0]));
+        }
+        return;
+      }
+
+      if (stats) stats.failed += 1;
+
+      if (r.status === 429) {
+        if (stats) stats.rateLimited += 1;
+        this.block(GLOBAL_LIMIT_CODE_RE.test(r.errorCode || '') ? 'global_rate_limit' : 'rate_limit', { waitMs, detail });
+        return;
+      }
+
+      if (r.status === 0 || r.status >= 500) {
+        this.serverErrorCount += 1;
+        if (this.serverErrorCount >= this.options.serverErrorLimit) {
+          this.serverErrorCount = 0;
+          this.block('server_error', { detail });
+        }
+      }
+    }
+
+    // ---------- 与页面主世界通信 ----------
+    request(type, payload = {}, timeoutMs = 3000) {
+      const id = `${type}-${now()}-${Math.random().toString(36).slice(2)}`;
+      return new Promise(resolve => {
+        const timer = setTimeout(() => {
+          this.pendingReplies.delete(id);
+          resolve({ available: false, timeout: true });
+        }, timeoutMs);
+        this.pendingReplies.set(id, data => {
+          clearTimeout(timer);
+          resolve(data);
+        });
+        window.postMessage({ source: GUARD_SOURCE, type, id, ...payload }, window.location.origin);
+      });
+    }
+
+    drain(timeoutMs = this.options.drainTimeoutMs) {
+      return this.request('drain', { timeoutMs }, timeoutMs + 2000);
+    }
+
+    // 读取服务端记录的 last_read_post_number，确认 timings 真正被计入
+    async verifyTopic(topicId, expectedPost) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), this.options.verifyTimeoutMs);
+      try {
+        const response = await this.fetchImpl(`${this.baseUrl}/t/${topicId}.json`, {
+          credentials: 'include',
+          headers: { Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+          signal: controller.signal
+        });
+        if (response.status === 429) {
+          const retryAfter = retrySeconds(response.headers.get('Retry-After'));
+          return { checked: false, rateLimited: true, retryAfter: Number.isFinite(retryAfter) ? retryAfter : null };
+        }
+        if (response.status === 403 && response.headers.get('cf-mitigated')) {
+          return { checked: false, challenge: true };
+        }
+        if (!response.ok) return { checked: false, status: response.status };
+        const data = await response.json();
+        const lastRead = Number(data?.last_read_post_number);
+        if (!Number.isFinite(lastRead)) return { checked: false, reason: 'no_field' };
+        return { checked: true, ok: lastRead >= expectedPost, lastRead, expected: expectedPost };
+      } catch (error) {
+        return { checked: false, error: String(error) };
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    // 离开当前帖之前调用：冲刷队列 → 检查是否被拦 → 校验服务端是否计入。
+    // 返回 { proceed, effective, reason }：
+    //   proceed=false  调用方应暂停（onBlock 已被触发）
+    //   effective=false 本帖阅读未被计入，调用方不应把它记为已读
+    async beforeLeaveTopic(topicId) {
+      if (!topicId) return { proceed: true, effective: null };
+
+      if (this.isBlocked()) return { proceed: false, effective: false, reason: this.state.reason };
+      const queue = await this.drain();
+      if (this.isBlocked()) return { proceed: false, effective: false, reason: this.state.reason, queue };
+
+      if (queue.available && queue.blocked) {
+        // Discourse 自己处于退避中（429/5xx 后），但我们还没收到 429 观测（例如 hook 晚于请求注入）
+        const waitMs = Math.max(0, queue.blockedUntil - now());
+        const status = this.block('rate_limit', { waitMs, detail: { source: 'screen-track', pending: queue.pending } });
+        return { proceed: false, effective: false, reason: status.reason, queue };
+      }
+
+      const stats = this.getTopicStats(topicId);
+      const undelivered = queue.available && (queue.pending > 0 || queue.inProgress);
+
+      if (stats.ok === 0 || undelivered) {
+        this.state.noEffectStreak = (this.state.noEffectStreak || 0) + 1;
+        this.saveState();
+        const hint = document.hasFocus() ? null : '页面未获得焦点，Discourse 不会累计阅读时间';
+        if (this.state.noEffectStreak >= this.options.noEffectTopicLimit) {
+          const status = this.block('no_effect', {
+            detail: { topicId, noEffectStreak: this.state.noEffectStreak, hint, hookSeen: this.hookSeen, queue }
+          });
+          return { proceed: false, effective: false, reason: status.reason, hint };
+        }
+        return { proceed: true, effective: false, reason: 'no_timings', hint };
+      }
+
+      this.state.noEffectStreak = 0;
+
+      if (this.verifyEnabled && stats.maxOkPost > 0) {
+        const verdict = await this.verifyTopic(topicId, stats.maxOkPost);
+        if (verdict.rateLimited) {
+          const status = this.block('global_rate_limit', { waitMs: verdict.retryAfter ? verdict.retryAfter * SECOND : null, detail: { topicId, source: 'verify' } });
+          return { proceed: false, effective: null, reason: status.reason };
+        }
+        if (verdict.challenge) {
+          const status = this.block('challenge', { manualOnly: true, detail: { topicId, source: 'verify' } });
+          return { proceed: false, effective: null, reason: status.reason };
+        }
+        if (verdict.checked && !verdict.ok) {
+          this.state.silentFailStreak = (this.state.silentFailStreak || 0) + 1;
+          this.saveState();
+          if (this.state.silentFailStreak >= this.options.silentFailLimit) {
+            const status = this.block('silent_throttle', { detail: { topicId, ...verdict } });
+            return { proceed: false, effective: false, reason: status.reason };
+          }
+          return { proceed: true, effective: false, reason: 'not_counted', verdict };
+        }
+        if (verdict.checked && verdict.ok) {
+          this.state.silentFailStreak = 0;
+          // 一帖完整生效，说明限流已经解除，重置连续计数
+          this.state.streak = 0;
+        }
+      }
+
+      this.saveState();
+      return { proceed: true, effective: true, stats: { ...stats } };
+    }
+
+    destroy() {
+      window.removeEventListener('message', this._onMessage);
+      window.removeEventListener('storage', this._onStorage);
+      this.pendingReplies.clear();
+    }
+  }
+
+  ReadGuard.REASON_TEXT = REASON_TEXT;
+  ReadGuard.DEFAULTS = DEFAULTS;
+  window.AotuReadGuard = ReadGuard;
+})();

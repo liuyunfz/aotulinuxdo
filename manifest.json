@@ -1,9 +1,11 @@
 {
   "manifest_version": 3,
   "name": "linux.do 小助手（本地增强版）",
-  "version": "2.6.6",
+  "version": "2.6.7",
   "description": "linux.do 本地阅读助手；账户浏览帖子数按近 100 日统计，并仅在开始、结束或手动点击时更新。",
-  "permissions": ["storage"],
+  "permissions": [
+    "storage"
+  ],
   "host_permissions": [
     "https://linux.do/*",
     "https://idcflare.com/*",
@@ -20,13 +22,38 @@
   },
   "content_scripts": [
     {
-      "matches": ["https://linux.do/*", "https://idcflare.com/*"],
-      "js": ["lib/html2canvas.min.js", "content/bridge.js", "content/account-parser.js", "content/assistant.js"],
+      "matches": [
+        "https://linux.do/*",
+        "https://idcflare.com/*"
+      ],
+      "js": [
+        "content/page-hook.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://linux.do/*",
+        "https://idcflare.com/*"
+      ],
+      "js": [
+        "lib/html2canvas.min.js",
+        "content/bridge.js",
+        "content/account-parser.js",
+        "content/read-guard.js",
+        "content/assistant.js"
+      ],
       "run_at": "document_idle"
     },
     {
-      "matches": ["https://connect.linux.do/*"],
-      "js": ["content/account-parser.js", "content/connect-reader.js"],
+      "matches": [
+        "https://connect.linux.do/*"
+      ],
+      "js": [
+        "content/account-parser.js",
+        "content/connect-reader.js"
+      ],
       "run_at": "document_idle"
     }
   ],
@@ -36,5 +63,6 @@
       "16": "linux.do.png",
       "32": "linux.do.png"
     }
-  }
+  },
+  "minimum_chrome_version": "111"
 }

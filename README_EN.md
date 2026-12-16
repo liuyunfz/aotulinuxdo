@@ -4,8 +4,11 @@ English · [简体中文](README.md)
 
 A local Google Chrome reading helper for [Linux.do](https://linux.do/), migrated from an enhanced userscript. Uses Manifest V3; no userscript manager or build step is required.
 
+Based on [huades/aotulinuxdo](https://github.com/huades/aotulinuxdo) 2.6.6.
+
 ## Features
 
+- Reading pauses on HTTP 429 and respects the longer of the server’s wait hints. A challenge or five consecutive cooldowns require a manual restart. Click the countdown to cancel automatic resumption.
 - Click the extension icon to open Linux.do in a new tab.
 - Automatic reading, smooth scrolling, pauses, elapsed-time display and reading history.
 - Optional automatic likes with mode and minimum-like-count controls.
@@ -16,7 +19,7 @@ A local Google Chrome reading helper for [Linux.do](https://linux.do/), migrated
 
 ## Requirements and Installation
 
-Use Google Chrome with Manifest V3 support and a signed-in Linux.do account.
+Use Google Chrome 111 or later and a signed-in Linux.do account.
 
 1. Click **Code → Download ZIP** in this repository and extract it to a permanent folder.
 2. Open `chrome://extensions/` in Chrome.

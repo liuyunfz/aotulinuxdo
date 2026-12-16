@@ -4,6 +4,8 @@
 
 面向 [Linux.do](https://linux.do/) 的本地 Google Chrome 阅读助手，由增强版用户脚本迁移而来。采用 Manifest V3（Chrome 扩展配置格式），无需油猴或编译。
 
+基于 [huades/aotulinuxdo](https://github.com/huades/aotulinuxdo) 2.6.6 开发。
+
 ## 功能
 
 - 点击扩展图标，在新标签打开 Linux.do。
@@ -16,7 +18,7 @@
 
 ## 环境与安装
 
-需要支持 Manifest V3 的 Google Chrome，以及已登录的 Linux.do 账户。
+需要 Google Chrome 111 或以上版本，以及已登录的 Linux.do 账户。
 
 1. 在本仓库点击 **Code → Download ZIP**，将压缩包解压到固定文件夹。
 2. 在 Chrome 地址栏输入 `chrome://extensions/`。
@@ -67,6 +69,8 @@ Lv0/Lv1 账户条件使用论坛累计统计；Lv2+ 使用 Connect 条件。只�
 
 ```text
 background/service-worker.js  后台请求与临时标签管理
+content/page-hook.js          页面请求观测
+content/read-guard.js         阅读校验与冷却
 content/assistant.js          界面、自动阅读与点赞逻辑
 content/account-parser.js     共享账户字段解析
 content/connect-reader.js     Connect 页面读取
@@ -75,6 +79,18 @@ lib/html2canvas.min.js        本地截图依赖
 linux.do.png                 扩展图标
 manifest.json                扩展配置
 ```
+
+## 2.6.7 更新：阅读接口限流识别
+
+- 新增 `content/page-hook.js`（MAIN world，document_start）：观测 Discourse 前端发出的 `POST /topics/timings` 真实响应。旧版拦截器运行在隔离世界，看不到页面请求；Discourse 遇到 429 会静默排队重试，页面无任何异常，所以脚本会一直“空转”。
+- 新增 `content/read-guard.js`：
+  - `/topics/timings` 返回 429 → 按 `Retry-After` / `wait_seconds` 暂停，倒计时结束自动恢复；冷却后短时间再次被限流则指数退避，连续 5 次后停止自动恢复。
+  - 全局限流（`Discourse-Rate-Limit-Error-Code` 为 `ip_*` / `id_*`）同样暂停；点赞等业务限流不影响阅读。
+  - Cloudflare 挑战（`403` + `cf-mitigated: challenge`）→ 停止，需用户在页面完成验证后手动开始，扩展不会绕过验证。
+  - 离开帖子前冲刷 Discourse 阅读队列（整页跳转会丢弃未发送的记录），并读取 `/t/{id}.json` 的 `last_read_post_number` 校验服务端是否真正计入；连续未计入判定为静默限流。
+  - 连续 3 帖没有任何成功上报（常见原因：窗口未聚焦，Discourse 不累计时间）→ 暂停并提示。
+  - 未被计入的帖子不再记为本地已读。
+- 测试：`node tests/test-read-guard.js .`
 
 ## 2.6.6 更新
 
