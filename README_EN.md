@@ -56,17 +56,23 @@ When new data is required, the extension reuses a [Connect account page](https:/
 
 Existing tabs, tabs activated by the user, and tabs navigated elsewhere are preserved. Sign-in, verification and read failures leave the page available for troubleshooting. Valid cached data renders immediately; automatic reading navigation does not reopen Connect.
 
-## Site proxy in 2.7.0
+## Site proxy in 2.7.1
 
 Open **Extension options** from the browser’s extension manager even if the forum is unavailable. The helper also links to this page from the **节点** tab or the collapsible section. Disable older copies of the extension before loading this fork.
 
 1. Enter the final HTTPS subscription URL and authorize its host. The importer accepts Clash YAML, JSON, newline-separated links and Base64 link lists, up to 2 MiB and 2,000 distinct nodes. It omits cookies and rejects redirects.
-2. Select an unauthenticated HTTP, HTTPS, SOCKS4 or SOCKS5 proxy and confirm. For authenticated or encrypted nodes such as SS, VMess, VLESS or Trojan, select the node in a local client and enter its HTTP or SOCKS5 listener port on `127.0.0.1`. Node selection is manual and leaves reading cooldowns intact.
+2. Select an unauthenticated HTTP, HTTPS, SOCKS4 or SOCKS5 proxy and confirm. VLESS, Trojan, SS and VMess appear in the list as incompatible with direct browser connections. A local HTTP or SOCKS5 listener is optional. Node selection is manual and leaves reading cooldowns intact.
 3. Reopen the forum. A saved rule does not guarantee that the selected endpoint is reachable. **恢复原设置** clears this extension’s rule. Clearing the list preserves the rule.
 
-**Scope**. The regular profile routes linux.do and its subdomains through the selected endpoint. All other sites go direct, which may override a system proxy. Use a separate browser profile if other sites require that proxy. Incognito windows do not inherit the rule. The extension declines to replace fixed proxies, other PAC scripts, auto-detection or settings controlled by another extension or policy.
+**Scope**. Only the exact host `linux.do` in regular windows uses the selected endpoint. Subdomains, including Connect, and other sites keep their previous routes. When upgrading, the helper releases its old 2.7.0 rule.
 
-The extension stores only node metadata in session storage. The active proxy address and port persist in browser settings until the rule is cleared. Subscription URLs, raw responses and credential fields are not saved by the extension.
+- Chrome and Edge preserve explicit direct connections or representable fixed proxies and domain exceptions. The extension declines to replace existing PAC scripts, automatic detection, unsupported bypass rules and settings controlled by other extensions or policy.
+- In system mode, the browser does not expose the underlying rules. The helper defaults to leaving the configuration alone. Only confirm direct mode if all traffic already goes direct. Restore before switching networks or enabling a system proxy. This temporary selection is cleared at browser startup.
+- The unsigned Firefox 140+ test package uses [proxy.onRequest](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/proxy/onRequest) for `https://linux.do/*` without replacing global proxy settings. Load its extracted manifest temporarily via `about:debugging#/runtime/this-firefox`. This build has not been tested in a live Firefox browser.
+
+The extension stores node summaries in session storage. Chromium retains the selected proxy endpoint and original routing details in its PAC rule. Firefox saves the selected endpoint in local extension storage. Subscription URLs, raw responses and authentication fields are discarded.
+
+Run `python3 scripts/package.py` to generate separate Chromium and Firefox ZIP files in `dist/`.
 
 Run `node tests/test-read-guard.js .` and `node --test tests/test-nodes.js` with Node.js 22 for offline regression tests.
 

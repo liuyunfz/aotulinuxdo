@@ -69,20 +69,20 @@ test('端口、服务器和协议严格校验，节点名称不成为脚本', ()
   for (const port of [0, -1, 65536, 12.5, '1;DIRECT']) assert.equal(Subscription.endpoint('example.org', port), null);
   assert.equal(Subscription.parse('https://example.org/subscription/secret').length, 0);
   const node = Subscription.parse('http://proxy.example:80#evil%22%3Balert(1)')[0];
-  assert.ok(!Routing.pac(node).includes('alert'));
+  assert.ok(!Routing.pac(node, {mode:'direct'}).includes('alert'));
   assert.throws(() => Routing.pac({ ...node, type: '__proto__' }));
   assert.throws(() => Routing.pac({ ...node, host: 'host; DIRECT' }));
 });
 
-test('PAC 精确匹配 Linux.do、子域和末尾点，不误匹配其他域名', () => {
+test('PAC 只匹配主域名，排除子域名和相似域名', () => {
   const { Subscription, Routing } = env();
   for (const [scheme, prefix] of Object.entries({http:'PROXY',https:'HTTPS',socks4:'SOCKS4',socks5:'SOCKS5'})) {
     const node = Subscription.parse(scheme + '://node.example:8080')[0];
-    const route = vm.runInNewContext(Routing.pac(node) + '\nFindProxyForURL');
-    for (const host of ['linux.do', 'connect.linux.do', 'A.B.LINUX.DO.']) {
+    const route = vm.runInNewContext(Routing.pac(node, {mode: 'direct'}) + '\nFindProxyForURL');
+    for (const host of ['linux.do', 'LINUX.DO.']) {
       assert.equal(route('', host), prefix + ' node.example:8080');
     }
-    for (const host of ['evillinux.do', 'linux.do.example', 'idcflare.com', 'example.org', 'localhost']) {
+    for (const host of ['connect.linux.do', 'A.B.LINUX.DO.', 'evillinux.do', 'linux.do.example', 'idcflare.com', 'example.org', 'localhost']) {
       assert.equal(route('', host), 'DIRECT');
     }
   }
@@ -127,7 +127,7 @@ test('禁止明文订阅、通配符、URL 内嵌凭据和未经授权的拉取'
 
 test('只修改普通窗口，拒绝覆盖已有代理，支持切换并恢复', async () => {
   const { Subscription, Routing, context } = env();
-  const initial = { levelOfControl: 'controllable_by_this_extension', value: { mode: 'system' } };
+  const initial = { levelOfControl: 'controllable_by_this_extension', value: { mode: 'direct' } };
   let current = initial;
   context.chrome.proxy = { settings: {
     get: (_, cb) => cb(current),
@@ -149,9 +149,115 @@ test('只修改普通窗口，拒绝覆盖已有代理，支持切换并恢复',
   assert.equal(current, initial);
   for (const other of [{...initial, levelOfControl:'controlled_by_other_extensions'},
     {...initial, levelOfControl:'not_controllable'}, {...initial, value:{mode:'fixed_servers'}},
+    {...initial, value:{mode:'auto_detect'}}, {...initial, value:{mode:'system'}},
     {...initial, value:{mode:'pac_script'}}]) {
     current = other;
     await assert.rejects(Routing.apply(node), /未覆盖/);
     assert.equal(current, other);
   }
+});
+
+function compile(data) {
+  const shExpMatch = (host, pattern) => pattern.startsWith('*') ? host.endsWith(pattern.slice(1)) : host === pattern;
+  const fn = vm.runInNewContext(data + '\nFindProxyForURL', { shExpMatch });
+  return url => fn(url, new URL(url).hostname);
+}
+
+test('原有固定代理继续处理子域名和其他网站，包括旁路规则与 WebSocket', () => {
+  const { Subscription, Routing } = env();
+  const node = Subscription.parse(sample)[0];
+  const original = { mode: 'fixed_servers', rules: {
+    proxyForHttp: { host: 'old.example', port: 3128 },
+    proxyForHttps: { scheme: 'https', host: 'secure.example' },
+    fallbackProxy: { scheme: 'socks5', host: 'fallback.example' },
+    bypassList: ['*.lan', 'intranet.example', '<local>']
+  } };
+  const route = compile(Routing.pac(node, original));
+  assert.equal(route('https://linux.do/'), 'SOCKS5 node.example:1080');
+  assert.equal(route('https://connect.linux.do/'), 'HTTPS secure.example:443');
+  assert.equal(route('https://linux.do.example/'), 'HTTPS secure.example:443');
+  assert.equal(route('http://example.org/'), 'PROXY old.example:3128');
+  assert.equal(route('wss://example.org/'), 'SOCKS5 fallback.example:1080');
+  for (const url of ['http://test.lan', 'https://intranet.example', 'http://test']) {
+    assert.equal(route(url), 'DIRECT');
+  }
+  for (const pattern of ['10.0.0.0/8', '<-loopback>', 'https://example.org', 'foo:443']) {
+    original.rules.bypassList = [pattern];
+    assert.throws(() => Routing.pac(node, original), /未覆盖/);
+  }
+});
+
+test('连续切换并重开设置页后仍保留初始固定代理', async () => {
+  const { Subscription, Routing, context } = env();
+  let current = { levelOfControl: 'controllable_by_this_extension',
+    value: {mode:'fixed_servers',rules:{singleProxy:{host:'old.example',port:8080}}} };
+  context.chrome.proxy = {settings:{
+    get: (_, cb) => cb(current),
+    set: ({value}, cb) => { current = { levelOfControl: 'controlled_by_this_extension', value }; cb(); }
+  }};
+  const node = Subscription.parse(sample)[0];
+  await Routing.apply(node);
+  const reopened = env();
+  reopened.context.chrome.proxy = context.chrome.proxy;
+  await reopened.Routing.apply({ ...node, port: 1081 });
+  const route = compile(current.value.pacScript.data);
+  assert.equal(route('https://linux.do'), 'SOCKS5 node.example:1081');
+  assert.equal(route('https://example.com'), 'PROXY old.example:8080');
+});
+
+test('系统代理默认不可覆盖，临时直连确认和旧版升级只清理本扩展的规则', async () => {
+  const { Subscription, Routing, context } = env();
+  const initial = {levelOfControl:'controllable_by_this_extension',value:{mode:'system'}};
+  let current = initial, startup, installed;
+  context.chrome.runtime.onStartup = { addListener: fn => { startup = fn; } };
+  context.chrome.runtime.onInstalled = { addListener: fn => { installed = fn; } };
+  context.chrome.proxy = { settings: {
+    get: (_, cb) => cb(current),
+    set: ({value}, cb) => { current = { levelOfControl: 'controlled_by_this_extension', value }; cb(); },
+    clear: ({scope}) => { assert.equal(scope, 'regular_only'); current = initial; }
+  }};
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '../background/proxy-migration.js'), 'utf8'), context);
+  const node = Subscription.parse(sample)[0];
+  await assert.rejects(Routing.apply(node), /系统/);
+  assert.equal(current, initial);
+  await Routing.apply(node, true);
+  assert.equal((await Routing.status()).active, 'SOCKS5 node.example:1080');
+  startup();
+  assert.equal(current, initial);
+  const old = {mode: 'pac_script',pacScript:{data:'host.slice(-9) === ".linux.do" ... return "DIRECT";'}};
+  current = {value:old,levelOfControl:'controlled_by_other_extensions'};
+  installed();
+  assert.equal(current.value, old);
+  current.levelOfControl = 'controlled_by_this_extension';
+  installed();
+  assert.equal(current, initial);
+});
+
+test('Firefox 只注册主域 HTTPS 请求，未选中、无痕和其他站点保留原结果', async () => {
+  const { context, Subscription } = env();
+  let listener, urls, stored = {};
+  context.browser = {
+    proxy: { onRequest: { addListener: (fn, filter) => { listener = fn; urls = filter.urls; } } },
+    permissions: { contains: async () => true },
+    storage: { local: {
+      get: async () => stored, set: async value => { stored = value; }, remove: async key => { delete stored[key]; }
+    } }
+  };
+  for (const file of ['options/gecko.js', 'background/gecko-proxy.js']) {
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '..', file), 'utf8'), context);
+  }
+  const api = vm.runInContext('SiteProxy', context);
+  assert.deepEqual([...urls], ['https://linux.do/*']);
+  const request = { url: 'https://linux.do/latest' };
+  assert.equal(await listener(request), undefined);
+  await api.apply(Subscription.parse(sample)[0]);
+  assert.equal((await api.status()).active, 'SOCKS5 node.example:1080');
+  assert.deepEqual(structuredClone(await listener(request)), [
+    {type:'socks',host:'node.example',port:1080,proxyDNS:true},null
+  ]);
+  assert.equal(await listener({...request, incognito:true}), undefined);
+  assert.equal(await listener({url:'https://connect.linux.do/'}), undefined);
+  assert.equal(await listener({url:'https://example.org/'}), undefined);
+  await api.clear();
+  assert.equal(await listener(request), undefined);
 });

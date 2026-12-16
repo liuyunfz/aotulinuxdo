@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="nodes.css">
   <script defer src="../lib/js-yaml.min.js"></script>
   <script defer src="subscription.js"></script>
+  <script defer src="gecko.js"></script>
   <script defer src="routing.js"></script>
   <script defer src="nodes.js"></script>
 </head>
@@ -19,7 +20,13 @@
         <div><div class="caption"><i></i>当前规则</div><strong id="route">正在读取浏览器设置…</strong></div>
         <button id="restore" disabled>恢复原设置</button>
       </div>
-      <p>仅普通窗口的 linux.do 及其子域名走所选节点。其他网站直连，可能暂时跳过系统代理。切换不会重置阅读冷却。</p>
+      <p>仅普通窗口中的 linux.do 主域名使用所选节点。connect.linux.do、其他子域名及外站沿用原有路径。切换不会重置阅读冷却。</p>
+      <div id="system" hidden>
+        <p>Chrome 和 Edge 不向扩展提供系统分流规则。如果使用了系统代理、自动检测或 PAC，请保持此项关闭。</p>
+        <label><input id="direct" type="checkbox" autocomplete="off">我已确认系统未启用代理，其他网站原本全部直连</label>
+        <p>此确认只适用于当前网络环境。切换网络或启用系统代理前，请先恢复原设置。浏览器重启时助手会撤销这条临时规则。</p>
+      </div>
+      <p id="baseline"></p>
     </section>
     <div role="status" id="notice" hidden></div>
     <section>
@@ -33,7 +40,7 @@
       </form>
       <details>
         <summary>使用本地代理客户端</summary>
-        <p>适用于 VMess、VLESS、Trojan、SS 或需认证的节点。在本地客户端选择节点，再填写它的本机监听端口。</p>
+        <p>可选。扩展能识别 VLESS、Trojan、SS 和 VMess，但无法直接连接这些协议。如果已有本机 HTTP 或 SOCKS5 代理，可在这里填写端口。</p>
         <form id="local" class="row">
           <select id="protocol" aria-label="本地代理协议"><option value="http">HTTP</option><option value="socks5">SOCKS5</option></select>
           <span>127.0.0.1</span>
@@ -54,14 +61,14 @@
       <ul id="list"></ul>
       <p id="empty">获取订阅后，在这里选择节点。</p>
     </section>
-    <footer>请只使用可信的订阅与代理。启用后规则会保留到手动恢复或停用扩展，清空列表不会解除已应用的规则。</footer>
+    <footer>请只使用可信的订阅与代理。VLESS、Trojan、SS 等协议仅可识别，纯扩展无法直连。清空列表不会撤销当前规则。</footer>
   </main>
   <dialog id="confirm">
     <form method="dialog">
       <h2>为 Linux.do 应用此节点？</h2>
       <strong id="target"></strong>
-      <p>仅代理 linux.do 及其子域名。普通窗口中的其他网站将直连，即使系统配置了代理。无痕窗口不受影响。</p>
-      <p>浏览器会保存这条规则。节点不可用时，请回到扩展选项恢复原设置。</p>
+      <p>仅代理普通窗口的 linux.do 主域名。子域名和其他网站沿用原有路径。</p>
+      <p id="confirmation-scope"></p>
       <div class="row"><button value="cancel" autofocus>取消</button><button value="apply" class="primary">确认应用</button></div>
     </form>
   </dialog>

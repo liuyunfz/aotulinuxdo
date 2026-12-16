@@ -1,3 +1,6 @@
+if (typeof importScripts === 'function') importScripts('proxy-migration.js');
+const ext = globalThis.browser ?? chrome;
+
 const connectRequests = new Map();
 const connectReloadTimes = new Map();
 
@@ -5,11 +8,11 @@ async function readConnectAccount(message, sender) {
   // Keep account loading in the reading window without activating a tab or window.
   const windowId = sender.tab?.windowId;
   const windowOptions = Number.isInteger(windowId) ? { windowId } : {};
-  let tabs = await chrome.tabs.query({ url: 'https://connect.linux.do/*', ...windowOptions });
+  let tabs = await ext.tabs.query({ url: 'https://connect.linux.do/*', ...windowOptions });
   let error = 'Connect 页面尚未就绪';
   let temporaryTabId = null;
   if (!tabs.length && message.ensurePage) {
-    tabs = [await chrome.tabs.create({ url: 'https://connect.linux.do/', active: false, ...windowOptions })];
+    tabs = [await ext.tabs.create({ url: 'https://connect.linux.do/', active: false, ...windowOptions })];
     temporaryTabId = tabs[0].id;
     connectReloadTimes.set(tabs[0].id, Date.now());
   }
@@ -17,14 +20,14 @@ async function readConnectAccount(message, sender) {
   for (const tab of tabs) {
     if (message.refreshPage && Date.now() - (connectReloadTimes.get(tab.id) || 0) >= 30000) {
       connectReloadTimes.set(tab.id, Date.now());
-      await chrome.tabs.reload(tab.id);
+      await ext.tabs.reload(tab.id);
     }
     const deadline = Date.now() + (message.ensurePage ? 20000 : 1000);
     do {
       try {
-        const state = await chrome.tabs.get(tab.id);
+        const state = await ext.tabs.get(tab.id);
         if (state.status === 'complete') {
-          const result = await chrome.tabs.sendMessage(tab.id, {
+          const result = await ext.tabs.sendMessage(tab.id, {
             type: 'AUTOLINUXDO_READ_CONNECT_PAGE', username: message.username
           });
           if (result?.ok) {
@@ -32,9 +35,9 @@ async function readConnectAccount(message, sender) {
             // and tabs the user has activated or navigated elsewhere.
             if (tab.id === temporaryTabId) {
               try {
-                const current = await chrome.tabs.get(tab.id);
+                const current = await ext.tabs.get(tab.id);
                 if (!current.active && current.url?.startsWith('https://connect.linux.do/')) {
-                  await chrome.tabs.remove(tab.id);
+                  await ext.tabs.remove(tab.id);
                   connectReloadTimes.delete(tab.id);
                 }
               } catch {
@@ -51,7 +54,7 @@ async function readConnectAccount(message, sender) {
         error = 'Connect 页面脚本未就绪，请确认已重新加载扩展';
         if (message.ensurePage && !connectReloadTimes.has(tab.id)) {
           connectReloadTimes.set(tab.id, Date.now());
-          await chrome.tabs.reload(tab.id);
+          await ext.tabs.reload(tab.id);
         }
       }
       if (!message.ensurePage) break;
@@ -64,7 +67,7 @@ async function readConnectAccount(message, sender) {
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === 'AUTOLINUXDO_OPEN_NODES') {
     if (!['https://linux.do/', 'https://idcflare.com/'].some(origin => sender.url?.startsWith(origin))) return false;
-    chrome.runtime.openOptionsPage().then(
+    ext.runtime.openOptionsPage().then(
       () => sendResponse({ ok: true }),
       () => sendResponse({ ok: false })
     );
@@ -122,5 +125,5 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
 // Open linux.do in a new tab when the extension action is clicked.
 chrome.action.onClicked.addListener(() => {
-  chrome.tabs.create({ url: 'https://linux.do/' });
+  ext.tabs.create({ url: 'https://linux.do/' });
 });

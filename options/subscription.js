@@ -123,15 +123,23 @@ const Subscription = (() => {
     }
   }
 
-  async function download(input, permissions = chrome.permissions) {
+  async function download(input, permissions = (globalThis.browser ?? chrome).permissions) {
     let url;
     try { url = new URL(input); } catch {}
     if (!url || url.protocol !== 'https:' || url.username || url.password || url.hostname.includes('*')) {
       throw new Error('请使用不含用户名和密码的 HTTPS 订阅地址');
     }
     const permission = { origins: ['https://' + url.hostname + '/*'] };
-    const granted = await permissions.contains(permission);
-    if (!granted && !await permissions.request(permission)) throw new Error('未获得订阅域名访问权限');
+    // Firefox requires request() to run synchronously within the click handler.
+    // Chrome can skip the prompt when an origin is already granted.
+    let granted, allowed;
+    if (globalThis.browser?.proxy?.onRequest) {
+      [granted, allowed] = await Promise.all([permissions.contains(permission), permissions.request(permission)]);
+    } else {
+      granted = await permissions.contains(permission);
+      allowed = granted || await permissions.request(permission);
+    }
+    if (!allowed) throw new Error('未获得订阅域名访问权限');
     try {
       const response = await fetch(url.href, {
         credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error',

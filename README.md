@@ -30,18 +30,31 @@
 
 更新时替换本地源码，在扩展管理页点击 **重新加载**，再刷新论坛页面。无需 Node.js、API Key 或手动修改配置文件。
 
-## 2.7.0 节点切换
+## 2.7.1 节点切换
 
 **首次访问**　如果还打不开论坛，在浏览器扩展管理页进入小助手的「详细信息 → 扩展选项」。论坛内也可从「节点」标签或「订阅与节点」折叠栏进入。加载本分支时，请先停用旧版，避免两个助手同时运行。
 
 1. 在扩展选项页输入可信的 HTTPS 订阅地址，点击「获取节点」并授权该域名。使用无需重定向的最终地址。支持 Clash YAML 的 `proxies` 列表、同结构 JSON、逐行链接和 Base64 链接列表。单次最多 2 MiB，保留前 2000 个不同节点。
 2. 按名称、地址或协议查找节点。无需认证的 HTTP、HTTPS、SOCKS4 和 SOCKS5 节点可点击「使用」。核对目标和影响后点击「确认应用」，重新打开论坛。页面显示的「已应用」只说明浏览器已接受规则，不能保证远端节点可用。
-3. 对于 SS、VMess、VLESS、Trojan 和需认证的节点，在本地客户端中导入订阅并选择节点。展开「使用本地代理客户端」，选择 HTTP 或 SOCKS5，输入客户端在 `127.0.0.1` 上的监听端口并确认。之后由客户端负责选择加密节点，助手不启动或控制客户端。
+3. **VLESS、Trojan、SS 和 VMess 仅可识别，纯扩展无法直连。** 这些节点会显示「协议不支持直连」。勾选「仅可直接使用」可隐藏它们。使用可直连的节点无需安装本地组件。已有本机 HTTP 或 SOCKS5 代理时，也可选填其监听端口。
 4. 点击「恢复原设置」即可撤销本扩展的规则。切换、清空列表和重新打开页面均不会提前结束阅读冷却，也不会根据网络错误自动切换节点。
 
-**生效范围**　浏览器会保存普通窗口的 PAC 规则。仅 `linux.do` 和其子域名（包括 `connect.linux.do`）走选定代理。**其他网站直连，可能暂时跳过系统代理**，包括 `idcflare.com`。依赖系统代理访问其他网站时，建议使用单独的浏览器配置文件。无痕窗口不继承此规则。已有固定代理、其他 PAC、自动检测或其他扩展及策略控制时，助手拒绝覆盖。
+### 只有 linux.do 主域名使用所选节点
 
-**隐私**　只在扩展选项页输入订阅地址。订阅请求不携带 Cookie，不跟随重定向。扩展不保存订阅地址、响应原文和认证字段，只在 `chrome.storage.session` 中缓存名称、协议、主机、端口与兼容性标记。关闭浏览器后列表清空。已启用的代理地址和端口仍保存在浏览器规则中，直到手动恢复。请勿将含令牌的链接或包含隐私信息的节点名称发到公开仓库。
+普通窗口中的 `connect.linux.do`、其他子域名及外站保留原有路径。无痕窗口不应用新规则。升级时助手尝试清除 2.7.0 遗留的强制直连规则。如仍看到旧规则提示，请点「恢复原设置」，再选节点。
+
+| 原代理配置 | Chrome / Edge 行为 |
+| --- | --- |
+| 明确直连 | 保持外站直连 |
+| 可读取的固定代理 | 用 PAC 保留原固定代理、分协议规则与支持的域名例外。切换节点时继续沿用初始配置 |
+| 跟随系统 | 默认不写入。仅在确认系统原本全部直连、未启用 PAC 或自动检测时，可勾选确认项。浏览器重启会撤销这条临时规则，切换网络或启用系统代理前请先手动恢复 |
+| 其他 PAC、自动检测、复杂例外、其他扩展或策略控制 | 拒绝接管，原设置不变 |
+
+[Chrome 的代理接口](https://developer.chrome.com/docs/extensions/reference/api/proxy) 使用整份配置，不能在 PAC 中将其余请求交回系统解析。固定规则支持常见域名、前导通配符和 `<local>`。遇到 CIDR、端口或协议限制等无法完整复制的例外时不应用。
+
+**Firefox 140+ 测试包** 使用 [proxy.onRequest](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/proxy/onRequest) 单独处理 `https://linux.do/*`，无需改动全局代理配置。可在 `about:debugging#/runtime/this-firefox` 中临时加载解压后的 Firefox 包中的 `manifest.json`。该包未签名，尚未在 Firefox 实机验证。请允许扩展访问 Linux.do。
+
+**隐私**　只在扩展选项页输入订阅地址。订阅请求不携带 Cookie，不跟随重定向。扩展不保存订阅地址、响应原文和认证字段，只在 `chrome.storage.session` 中缓存名称、协议、主机、端口与兼容性标记。关闭浏览器后列表清空。Chrome / Edge 会在 PAC 中保留所选端点和原代理规则。Firefox 将所选端点保存在扩展本地存储中。点击「恢复原设置」可移除所选端点。请勿将含令牌的链接或包含隐私信息的节点名称发到公开仓库。
 
 ## 配置与使用
 
@@ -87,7 +100,9 @@ Lv0/Lv1 账户条件使用论坛累计统计；Lv2+ 使用 Connect 条件。只�
 ```text
 options/nodes.html            节点切换与本地代理入口
 options/subscription.js       获取订阅、解析与筛选元数据
-options/routing.js            域名匹配与浏览器代理设置
+options/routing.js            Chromium 主域名分流与原代理规则保留
+options/gecko.js              Firefox 逐请求分流
+background/proxy-migration.js 清理旧版规则
 background/service-worker.js  后台请求与临时标签管理
 content/page-hook.js          页面请求观测
 content/read-guard.js         阅读校验与冷却
@@ -108,6 +123,8 @@ manifest.json                扩展配置
 node tests/test-read-guard.js .
 node --test tests/test-nodes.js
 ```
+
+使用 `python3 scripts/package.py` 在 `dist/` 生成 Chromium 和 Firefox 的独立 ZIP 包。两个包均不包含原生组件。
 
 ## 2.6.7 更新：阅读接口限流识别
 

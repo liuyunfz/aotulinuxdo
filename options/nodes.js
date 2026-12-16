@@ -1,5 +1,7 @@
 'use strict';
 
+const ext = globalThis.browser ?? chrome;
+
 const byId = id => document.getElementById(id);
 const key = 'linuxdoNodeList';
 let nodes = [];
@@ -13,10 +15,22 @@ function notify(message, error = false) {
   notice.hidden = !message;
 }
 
+function canApply() {
+  return route.available || (route.system && byId('direct').checked);
+}
+
+function baseline() {
+  if (route.perRequest) return 'Firefox 仅对 https://linux.do 的请求选择代理，不改写浏览器代理设置。';
+  if (route.system || route.base?.confirmedDirect) return '仅在系统原本直连时使用。此规则不会跟随系统代理变化。';
+  if (route.base?.direct) return '其他网站继续使用浏览器原有的直连设置。';
+  return '其他网站继续使用原有固定代理及例外规则。';
+}
+
 function render() {
   byId('connection').classList.toggle('active', route.owned);
-  byId('route').textContent = route.owned ? (route.active || '本站代理规则已启用')
-    : route.available ? '跟随浏览器原设置' : '已有代理或策略限制，无法接管';
+  byId('route').textContent = route.reason || route.active || '跟随浏览器原设置';
+  byId('system').hidden = !route.system;
+  byId('baseline').textContent = route.available ? baseline() : '';
   byId('restore').disabled = !route.owned;
   byId('forget').disabled = !nodes.length;
   const query = byId('filter').value.trim().toLowerCase();
@@ -38,13 +52,13 @@ function render() {
     if (node.supported && Routing.directive(node) !== route.active) {
       const use = document.createElement('button');
       use.textContent = '使用';
-      use.disabled = !route.owned && !route.available;
+      use.disabled = !canApply();
       use.addEventListener('click', () => confirmNode(node));
       row.append(use);
     } else {
       const label = document.createElement('span');
       label.className = node.supported ? 'current' : 'hint';
-      label.textContent = node.supported ? '已应用' : node.auth ? '需客户端认证' : '需本地客户端';
+      label.textContent = node.supported ? '已应用' : node.auth ? '需认证，不能直连' : '协议不支持直连';
       row.append(label);
     }
     rows.append(row);
@@ -60,19 +74,21 @@ async function refresh() {
 }
 
 function confirmNode(node) {
-  if (!route.owned && !route.available) return notify('已有代理或策略限制，未修改网络设置。', true);
-  pending = node;
+  if (!canApply()) return notify(route.reason || '无法保留原代理设置。', true);
+  pending = { node, confirmedDirect: !!route.system && byId('direct').checked };
+  byId('confirmation-scope').textContent = baseline();
   byId('target').textContent = Routing.directive(node);
   byId('confirm').returnValue = 'cancel';
   byId('confirm').showModal();
 }
 
 byId('confirm').addEventListener('close', async () => {
-  const node = pending;
+  const selection = pending;
   pending = null;
-  if (!node || byId('confirm').returnValue !== 'apply') return;
+  if (!selection || byId('confirm').returnValue !== 'apply') return;
   try {
-    await Routing.apply(node);
+    await Routing.apply(selection.node, selection.confirmedDirect);
+    byId('direct').checked = false;
     notify('规则已应用。请重新打开 Linux.do 页面，检查连接。');
   } catch (error) { notify(error.message, true); }
   await refresh();
@@ -100,7 +116,7 @@ byId('subscribe').addEventListener('submit', async event => {
   notify('正在获取订阅…');
   try {
     const next = await Subscription.download(url);
-    await chrome.storage.session.set({ [key]: next });
+    await ext.storage.session.set({ [key]: next });
     nodes = next;
     byId('filter').value = '';
     byId('supported').checked = false;
@@ -118,7 +134,7 @@ byId('subscribe').addEventListener('submit', async event => {
 
 byId('forget').addEventListener('click', async () => {
   try {
-    await chrome.storage.session.remove(key);
+    await ext.storage.session.remove(key);
   } catch {
     notify('无法清空节点列表，请重试。', true);
     return;
@@ -129,8 +145,20 @@ byId('forget').addEventListener('click', async () => {
 });
 byId('filter').addEventListener('input', render);
 byId('supported').addEventListener('change', render);
-chrome.proxy.settings.onChange.addListener(refresh);
-chrome.storage.session.get(key).then(result => {
+byId('direct').addEventListener('change', render);
+if (ext.proxy.onRequest) {
+  ext.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local' && changes.linuxdoSiteProxy) void refresh();
+  });
+  ext.permissions.onAdded.addListener(refresh);
+  ext.permissions.onRemoved.addListener(refresh);
+} else {
+  ext.proxy.settings.onChange.addListener(() => {
+    byId('direct').checked = false;
+    void refresh();
+  });
+}
+ext.storage.session.get(key).then(result => {
   nodes = result[key] || [];
   return refresh();
 }).catch(() => notify('无法读取本次会话的节点列表。', true));

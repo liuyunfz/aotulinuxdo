@@ -6105,7 +6105,7 @@ class BrowseController {
         section.querySelector('button').addEventListener('click', async event => {
             if (!event.isTrusted) return;
             try {
-                const result = await chrome.runtime.sendMessage({ type: 'AUTOLINUXDO_OPEN_NODES' });
+                const result = await (globalThis.browser ?? chrome).runtime.sendMessage({ type: 'AUTOLINUXDO_OPEN_NODES' });
                 if (result?.ok) return;
             } catch {}
             this.showNotification('请从扩展管理页打开小助手的“扩展选项”。');
@@ -7336,7 +7336,7 @@ class BrowseController {
         let connectPage;
         try {
             if (CURRENT_DOMAIN === 'linux.do') {
-                connectPage = await chrome.runtime.sendMessage({ type: 'AUTOLINUXDO_CONNECT_ACCOUNT', username,
+                connectPage = await (globalThis.browser ?? chrome).runtime.sendMessage({ type: 'AUTOLINUXDO_CONNECT_ACCOUNT', username,
                     ensurePage: true, refreshPage: isManualRefresh })
                     .catch(error => ({ ok: false, error: error.message }));
                 if (connectPage?.ok && Number.isInteger(connectPage.account?.level)) {
@@ -7582,7 +7582,7 @@ class BrowseController {
 
     // Lv2+ 只读取 connect 账户条件，失败时由加载入口统一展示错误。
     async fetchLinuxDoDataWithGM(username, verifiedLevel, connectPage) {
-        const openedPage = connectPage || await chrome.runtime.sendMessage({
+        const openedPage = connectPage || await (globalThis.browser ?? chrome).runtime.sendMessage({
             type: 'AUTOLINUXDO_CONNECT_ACCOUNT', username
         }).catch(error => ({ ok: false, error: error.message }));
         const renderResponse = response => {

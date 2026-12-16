@@ -24,7 +24,7 @@
   window.GM_xmlhttpRequest = details => {
     let aborted = false;
     const timeout = Math.max(1000, Number(details.timeout) || 15000);
-    chrome.runtime.sendMessage({
+    (globalThis.browser ?? chrome).runtime.sendMessage({
       type: 'AUTOLINUXDO_FETCH',
       url: details.url,
       method: details.method || 'GET',
