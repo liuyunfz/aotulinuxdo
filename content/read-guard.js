@@ -36,6 +36,9 @@
   const GLOBAL_LIMIT_CODE_RE = /^(ip|id|user|global)[_-]/i;
   const LOCAL_REASONS = new Set(['server_error', 'no_effect', 'silent_throttle']);
 
+  // 相同截止时间也可能来自不同的 429。确认重试只针对用户看到的那一次。
+  const blockTime = state => state.history?.at(-1)?.at || 0;
+
   const REASON_TEXT = Object.freeze({
     rate_limit: '阅读接口被限流（429）',
     global_rate_limit: '站点全局限流（429）',
@@ -79,6 +82,7 @@
       this.options = { ...DEFAULTS, ...(options.config || {}) };
       this.onBlock = typeof options.onBlock === 'function' ? options.onBlock : () => {};
       this.onEvent = typeof options.onEvent === 'function' ? options.onEvent : () => {};
+      this.onRetryElsewhere = options.onRetryElsewhere || (() => {});
       this.fetchImpl = options.fetch || ((...args) => fetch(...args));
       this.baseUrl = options.baseUrl || window.location.origin;
       this.verifyEnabled = options.verifyEnabled !== false;
@@ -89,22 +93,32 @@
       this.hookSeen = false;
       this.state = this.loadState();
       this.exitCheck = null;
+      this.lastReport = null;
 
       // 同源标签页同步暂停，避免其它已打开的页面继续自动阅读。
       this._onStorage = event => {
         if (event.key !== STATE_KEY) return;
         const shared = this.loadState();
+        if (this.getStatus().canRetry429 && shared.releasedUntil === this.state.blockedUntil &&
+            !shared.blockedUntil && shared.releaseKind === 'manual429' && blockTime(shared) === blockTime(this.state)) {
+          this.state = shared;
+          this.lastReport = null;
+          this.onRetryElsewhere();
+          return;
+        }
         if (this.getStatus().canSkipLocal && shared.releasedUntil === this.state.blockedUntil && !shared.blockedUntil) {
           this.state = shared;
           return;
         }
         if (shared.blockedUntil <= now() && !shared.manualOnly) return;
         const replacesLocal = LOCAL_REASONS.has(this.state.reason) && !LOCAL_REASONS.has(shared.reason);
-        if (!replacesLocal && shared.blockedUntil <= this.state.blockedUntil && !shared.manualOnly) return;
+        const newer = blockTime(shared) > blockTime(this.state);
+        if (!replacesLocal && shared.blockedUntil <= this.state.blockedUntil && !shared.manualOnly && !newer) return;
         if (this.isBlocked() && !LOCAL_REASONS.has(this.state.reason) && LOCAL_REASONS.has(shared.reason)) return;
         shared.blockedUntil = Math.max(shared.blockedUntil, this.state.blockedUntil);
         shared.manualOnly ||= this.state.manualOnly;
         this.state = shared;
+        this.lastReport = null;
         this.onBlock(this.getStatus());
       };
       window.addEventListener('storage', this._onStorage);
@@ -160,6 +174,10 @@
           : REASON_TEXT[this.state.reason] || '阅读已暂停',
         explanation: blocked ? describe(this.state.reason, this.state.detail) : '',
         canSkipLocal: remainingMs > 0 && LOCAL_REASONS.has(this.state.reason),
+        canRetry429: remainingMs > 0 && ['rate_limit', 'global_rate_limit'].includes(this.state.reason) &&
+          this.state.detail?.status === 429 && !this.state.verificationRequired,
+        blockTime: blockTime(this.state),
+        lastReport: this.lastReport,
         remainingMs,
         blockedUntil: this.state.blockedUntil || 0,
         manualOnly: !!this.state.manualOnly,
@@ -174,23 +192,30 @@
       return this.getStatus().blocked;
     }
 
-    // 用户手动开始时调用：清除需要人工处理的状态（例如已完成 CF 验证）。
-    // 正在倒计时的 429 冷却不会被清除，返回剩余状态供调用方提示。
-    resetForManualStart({ skipLocal = false } = {}) {
-      if (skipLocal && this.getStatus().canSkipLocal) {
+    // 普通开始和出口检测不清除 429。单独的手动重试按钮确认后传入当时的状态。
+    resetForManualStart({ skipLocal = false, retry429 = null } = {}) {
+      const status = this.getStatus();
+      const manualRetry = retry429 && status.canRetry429 && retry429.blockTime === status.blockTime &&
+        retry429.blockedUntil === status.blockedUntil && retry429.reason === status.reason;
+      if (retry429 && !manualRetry) return status;
+      if ((skipLocal && status.canSkipLocal) || manualRetry) {
         const shared = this.loadState();
         // 确认框或网络请求返回时，另一个标签页可能已遇到新的限制。
-        if (shared.blockedUntil !== this.state.blockedUntil || shared.reason !== this.state.reason || shared.manualOnly !== this.state.manualOnly) {
+        if (shared.blockedUntil !== this.state.blockedUntil || shared.reason !== this.state.reason ||
+            shared.manualOnly !== this.state.manualOnly || blockTime(shared) !== status.blockTime || shared.verificationRequired) {
           if (shared.blockedUntil > now() || shared.manualOnly) this.state = shared;
           return this.getStatus();
         }
+        this.state.releaseKind = manualRetry ? 'manual429' : 'local';
         this.state.releasedUntil = this.state.blockedUntil;
         this.state.blockedUntil = 0;
-        this.state.lastBlockEndsAt = 0;
-        this.state.streak = 0;
+        this.state.lastBlockEndsAt = manualRetry ? now() : 0;
+        if (!manualRetry) this.state.streak = 0;
         this.serverErrorCount = 0;
       }
       if (this.state.blockedUntil <= now()) {
+        this.lastReport = null;
+        this.state.verificationRequired = false;
         this.state.manualOnly = false;
         this.state.blockedUntil = 0;
         this.state.reason = null;
@@ -259,11 +284,14 @@
       // 较短的重复响应不能覆盖决定当前截止时间的原因。
       const keepReason = current.remainingMs > 0 && !manualOnly && current.blockedUntil > t + cooldown &&
         !LOCAL_REASONS.has(current.reason);
+      this.lastReport = null;
       this.state = {
         ...this.state,
         reason: keepReason ? current.reason : reason,
         detail: keepReason ? current.detail : detail,
         releasedUntil: 0,
+        releaseKind: null,
+        verificationRequired: this.state.verificationRequired || current.reason === 'challenge' || reason === 'challenge',
         manualOnly: this.state.manualOnly || manualOnly || giveUp,
         blockedUntil,
         streak,
@@ -339,6 +367,13 @@
 
       const stats = r.topicId ? this.getTopicStats(r.topicId) : null;
       if (stats) stats.lastStatus = r.status;
+
+      // 仅展示本页后续的真实上报结果。普通 GET、跳转和限流前发出的迟到响应不能证明恢复。
+      if (r.method === 'POST' && r.path === this.state.detail?.path && r.startedAt > blockTime(this.state) &&
+          this.getStatus().canRetry429) {
+        this.lastReport = r.status >= 200 && r.status < 300 && r.validReport
+          ? { at: r.at, status: r.status } : null;
+      }
 
       if (r.status >= 200 && r.status < 300) {
         this.serverErrorCount = 0;

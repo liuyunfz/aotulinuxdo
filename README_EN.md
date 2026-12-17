@@ -56,7 +56,9 @@ When new data is required, the extension reuses a [Connect account page](https:/
 
 Existing tabs, tabs activated by the user, and tabs navigated elsewhere are preserved. Sign-in, verification and read failures leave the page available for troubleshooting. Valid cached data renders immediately; automatic reading navigation does not reopen Connect.
 
-## Reading pauses in 2.7.3
+## Reading pauses in 2.7.4
+
+After HTTP 429, confirm “跳过 429 冷却并重试” to dismiss the saved countdown and restart reading in the current tab. The server still decides whether to accept the request. A new 429 pauses reading again. The panel displays the time and status of a later successful reading report from this page. The helper still verifies read progress separately.
 
 A local pause for failed requests, missing reports or stalled progress can be skipped after confirmation. During a local pause eligible for automatic resumption, the focused tab checks the same site's `/cdn-cgi/trace` every 30 seconds and clears the local pause if the exit IP changes. The address stays in memory for that page. Reloading establishes a new baseline. Failed checks leave the timer intact. Server rate limits, queue delays and verification requirements still apply.
 

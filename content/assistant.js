@@ -1919,7 +1919,11 @@ class BrowseController {
         this.readGuard = typeof window.AotuReadGuard === 'function'
             ? new window.AotuReadGuard({
                 baseUrl: BASE_URL,
-                onBlock: status => this.handleReadGuardBlock(status)
+                onBlock: status => this.handleReadGuardBlock(status),
+                onRetryElsewhere: () => {
+                    this.cancelReadGuardResume();
+                    this.renderReadGuard();
+                }
             })
             : null;
 
@@ -4424,19 +4428,7 @@ class BrowseController {
         this.guardInfo.className = 'read-guard-info';
         this.guardInfo.hidden = true;
         this.guardInfo.innerHTML = '<strong></strong><div></div><div></div><button type="button" hidden>跳过本地冷却并开始</button>';
-        this.guardInfo.querySelector('button').addEventListener('click', event => {
-            if (!event.isTrusted || !this.readGuard?.getStatus().canSkipLocal) return;
-            if (!window.confirm('跳过助手的本地等待并开始自动阅读？')) return;
-            const status = this.readGuard.resetForManualStart({ skipLocal: true });
-            if (status.blocked) {
-                this.showNotification('冷却状态已变化，请查看最新提示');
-                this.renderReadGuard();
-                return;
-            }
-            const wasPaused = this.readGuardPaused;
-            this.renderReadGuard();
-            if (!wasPaused) void this.handleButtonClick();
-        });
+        this.guardInfo.querySelector('button').addEventListener('click', event => this.retryReading(event));
         this.renderReadGuard();
 
         // 阅读统计显示区域（始终显示在按钮下方）
@@ -6559,6 +6551,33 @@ class BrowseController {
         this.readGuardCountdownTimer = null;
     }
 
+    cancelReadGuardResume() {
+        this.readGuardPaused = false;
+        this.readGuardScheduled = false;
+        this.setSessionStorage('readGuardPaused', false);
+        this.setSessionStorage('readGuardScheduled', false);
+    }
+
+    async retryReading(event) {
+        if (!event.isTrusted || this.startReadingInFlight || this.autoRunning) return;
+        const before = this.readGuard?.getStatus();
+        if (!before?.canSkipLocal && !before?.canRetry429) return;
+        const question = before.canRetry429
+            ? '跳过助手记录的 429 倒计时并开始阅读？\n这不会改变站点限制。如果再次收到 429，助手会重新暂停。'
+            : '跳过助手的本地等待并开始自动阅读？';
+        if (!window.confirm(question)) return;
+        const status = this.readGuard.resetForManualStart(before.canRetry429 ? { retry429: before } : { skipLocal: true });
+        if (status.blocked) {
+            this.showNotification('冷却状态已变化，请查看最新提示');
+            this.renderReadGuard();
+            return;
+        }
+        // 只在当前标签页走一次正常启动流程，保留今日阅读、点赞等检查。
+        this.cancelReadGuardResume();
+        this.renderReadGuard();
+        await this.handleButtonClick();
+    }
+
     setButtonState(running) {
         if (!this.button) return;
         this.button.innerHTML = running
@@ -6589,11 +6608,13 @@ class BrowseController {
         };
         update(title, status.reasonText);
         update(detail, status.explanation);
-        const deadline = status.remainingMs > 0 ? '预计解除 ' + until + '\n剩余 ' + remaining : '';
-        const hint = status.manualOnly ? (status.reason === 'challenge' ? '需完成验证' : '需手动开始')
+        const deadline = status.remainingMs > 0 ? '预计重试 ' + until + '\n剩余 ' + remaining : '';
+        const hint = status.lastReport ? '本页上报成功 · HTTP ' + status.lastReport.status + ' · ' + new Date(status.lastReport.at).toLocaleTimeString()
+            : status.manualOnly ? (status.reason === 'challenge' ? '需完成验证' : '需手动开始')
             : status.canSkipLocal ? '检测到出口 IP 变化后会解除本地暂停' : '';
         update(timing, [deadline, hint].filter(Boolean).join('\n'));
-        skip.hidden = !status.canSkipLocal;
+        skip.hidden = !status.canSkipLocal && !status.canRetry429;
+        update(skip, status.canRetry429 ? '跳过 429 冷却并重试' : '跳过本地冷却并开始');
         const label = status.manualOnly ? this.t('startReading')
             : this.readGuardPaused ? '取消自动恢复' : '到期自动开始阅读';
         if (this.button.querySelector('.btn-text')?.textContent !== label) {
@@ -6659,10 +6680,7 @@ class BrowseController {
         }
 
         if (status.manualOnly) {
-            this.readGuardPaused = false;
-            this.setSessionStorage('readGuardPaused', false);
-            this.readGuardScheduled = false;
-            this.setSessionStorage('readGuardScheduled', false);
+            this.cancelReadGuardResume();
             this.renderReadGuard();
             const tip = status.reason === 'challenge'
                 ? '请在当前页面完成验证（不要关闭页面），然后再点击开始阅读'
@@ -9111,10 +9129,7 @@ class BrowseController {
 
     async handleButtonClick() {
         if (this.readGuardPaused) {
-            this.readGuardPaused = false;
-            this.readGuardScheduled = false;
-            this.setSessionStorage('readGuardPaused', false);
-            this.setSessionStorage('readGuardScheduled', false);
+            this.cancelReadGuardResume();
             this.renderReadGuard();
             this.showNotification('已取消限流冷却后的自动恢复');
             return;
@@ -9879,10 +9894,7 @@ class BrowseController {
     stopAutoReading() {
         const wasAutoRunning = this.autoRunning || this.isScrolling;
         this.clearReadGuardTimers();
-        this.readGuardPaused = false;
-        this.setSessionStorage('readGuardPaused', false);
-        this.readGuardScheduled = false;
-        this.setSessionStorage('readGuardScheduled', false);
+        this.cancelReadGuardResume();
         this.stopScrolling();
         this.stopNavigationGuard();
         this.autoRunning = false;

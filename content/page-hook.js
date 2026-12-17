@@ -81,7 +81,7 @@
     };
   };
 
-  const report = ({ url, method, status, getHeader, readBody, requestBody }) => {
+  const report = ({ url, method, status, getHeader, readBody, requestBody, startedAt, finalUrl }) => {
     const target = toUrl(url);
     if (!target || target.origin !== window.location.origin) return;
 
@@ -100,11 +100,17 @@
       errorCode: getHeader('Discourse-Rate-Limit-Error-Code') || null,
       cfMitigated: cfMitigated || null,
       hasFocus: document.hasFocus(),
+      startedAt,
       at: Date.now(),
       ...(isTimings ? parseTimingsBody(requestBody) : {})
     };
 
     if (status !== 429) {
+      if (isTimings && status >= 200 && status < 300) {
+        const final = toUrl(finalUrl || url);
+        base.validReport = final?.origin === target.origin && final.pathname === target.pathname &&
+          !/text\/html/i.test(getHeader('Content-Type') || '') && !!base.topicId && base.totalMs > 0;
+      }
       post(base);
       return;
     }
@@ -142,11 +148,14 @@
     const meta = this.__aotuMeta;
     if (meta) {
       meta.body = body;
+      const startedAt = Date.now();
       try {
         this.addEventListener('loadend', () => {
           try {
             report({
               url: meta.url,
+              finalUrl: this.responseURL,
+              startedAt,
               method: meta.method,
               status: this.status,
               requestBody: meta.body,
@@ -188,11 +197,14 @@
         if (init && 'body' in init) requestBody = init.body;
       } catch (_) {}
 
+      const startedAt = Date.now();
       const promise = originalFetch.apply(this, arguments);
       promise.then(response => {
         try {
           report({
             url: url || response.url,
+            finalUrl: response.url,
+            startedAt,
             method,
             status: response.status,
             requestBody,

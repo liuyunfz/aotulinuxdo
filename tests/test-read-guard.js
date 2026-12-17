@@ -81,6 +81,67 @@ function makeEnv({ verifyLastRead = () => 999, screenTrack = null } = {}) {
 const tick = (ms = 20) => new Promise(r => setTimeout(r, ms));
 
 const tests = {
+  async '手动确认 429 后允许单次重试，其他页取消预约，再次限流重新暂停'() {
+    const { win, sendTimings, storageListeners } = makeEnv();
+    const blocks = [];
+    const a = new win.AotuReadGuard({onBlock:s=>blocks.push(s)});
+    sendTimings(21, [1], {status:429, headers:{'retry-after':'86400'}});
+    await tick();
+    const before = a.getStatus();
+    assert.strictEqual(before.canRetry429, true);
+    assert.strictEqual(a.resetForManualStart().blocked, true);
+    let cancellations = 0;
+    const b = new win.AotuReadGuard({onRetryElsewhere:()=>cancellations++});
+    assert.strictEqual(a.resetForManualStart({retry429:before}).blocked, false);
+    storageListeners.forEach(fn => fn({key:'autolinuxdo_read_guard_v1'}));
+    assert.strictEqual(cancellations, 1);
+    assert.strictEqual(b.isBlocked(), false);
+    b.destroy();
+    sendTimings(21, [1], {status:429, headers:{'retry-after':'600'}});
+    await tick();
+    assert.strictEqual(blocks.length, 2);
+    assert.ok(a.getStatus().remainingMs >= 600000 && a.getStatus().remainingMs < 700000);
+    assert.strictEqual(a.getStatus().streak, 2);
+    assert.strictEqual(a.resetForManualStart({retry429:before}).blocked, true);
+  },
+
+  async '确认期间的重复 429 和网页验证不受旧确认影响'() {
+    const { win } = makeEnv();
+    const g = new win.AotuReadGuard();
+    const r = {kind:'timings',status:429,retryAfter:'86400',path:'/topics/timings'};
+    g.handleRequest(r);
+    const before = g.getStatus();
+    await tick();
+    const other = new win.AotuReadGuard();
+    other.handleRequest({...r, retryAfter:'30'});
+    assert.strictEqual(other.getStatus().blockedUntil, before.blockedUntil);
+    assert.strictEqual(g.resetForManualStart({retry429:before}).blocked, true);
+    g.block('challenge', {manualOnly:true});
+    g.handleRequest({...r, retryAfter:'90000'});
+    assert.strictEqual(g.getStatus().canRetry429, false);
+    assert.strictEqual(g.resetForManualStart({retry429:g.getStatus()}).blocked, true);
+  },
+
+  async '只有之后同一接口的有效 POST 能提供上报成功提示，不自动重启'() {
+    const { win, sendTimings, sendOther } = makeEnv();
+    const g = new win.AotuReadGuard();
+    sendTimings(31,[1],{status:429,headers:{'retry-after':'86400'}});
+    await tick();
+    const before = g.getStatus();
+    sendOther('/latest.json',{status:200});
+    sendTimings(31,[1],{status:200,headers:{'content-type':'text/html'}});
+    g.handleRequest({kind:'timings',method:'POST',path:'/topics/timings',status:200,startedAt:before.blockTime-1,validReport:true});
+    await tick();
+    assert.strictEqual(g.getStatus().lastReport, null);
+    sendTimings(31,[2],{status:204});
+    await tick();
+    assert.strictEqual(g.getStatus().lastReport.status, 204);
+    assert.strictEqual(g.getStatus().blockedUntil, before.blockedUntil);
+    sendTimings(31,[3],{status:429,headers:{'retry-after':'600'}});
+    await tick();
+    assert.strictEqual(g.getStatus().lastReport, null);
+  },
+
   async '旧的 24 小时记录保留绝对时间，缺少错误码时范围未知'() {
     const { win } = makeEnv();
     const deadline = Date.now() + 544 * 60000;
@@ -196,8 +257,9 @@ const tests = {
         c.guardInfo = {hidden:true, children:[{},{},{},{}]};
         c.renderReadGuard();
         assert.strictEqual(c.guardInfo.hidden, false);
-        assert.strictEqual(c.guardInfo.children[3].hidden, true);
-        assert.match(c.guardInfo.children[2].textContent, /预计解除 .*\n剩余 24:/);
+        assert.strictEqual(c.guardInfo.children[3].hidden, false);
+        assert.match(c.guardInfo.children[3].textContent, /跳过 429 冷却并重试/);
+        assert.match(c.guardInfo.children[2].textContent, /预计重试 .*\n剩余 24:/);
         assert.strictEqual(label.textContent, '到期自动开始阅读');
       }
       await c.handleButtonClick();
@@ -206,6 +268,20 @@ const tests = {
       await c.handleButtonClick();
       assert.strictEqual(memory.get('readGuardPaused'), false);
       assert.strictEqual(c.readGuard.getStatus().blockedUntil, deadline);
+      await c.handleButtonClick();
+      win.confirm = () => false;
+      await c.retryReading({isTrusted:true});
+      assert.strictEqual(c.readGuard.getStatus().blockedUntil, deadline);
+      assert.strictEqual(c.readGuardScheduled, true);
+      win.confirm = () => true;
+      await c.retryReading({isTrusted:false});
+      assert.strictEqual(c.readGuard.getStatus().blockedUntil, deadline);
+      await c.retryReading({isTrusted:true});
+      assert.strictEqual(c.readGuard.isBlocked(), false);
+      assert.strictEqual(c.readGuardScheduled, false);
+      assert.strictEqual(c.checkedLimit, true);
+      c.checkedLimit = false;
+      c.readGuard.handleRequest({kind:'timings', status:429, path:'/topics/timings', retryAfter:'60'});
       await c.handleButtonClick();
       c.readGuard.state.blockedUntil = Date.now() - 1;
       c.renderReadGuard();
