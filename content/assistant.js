@@ -1,4 +1,4 @@
-// linux.do 小助手（本地 Chrome 扩展）v2.5.0
+// linux.do 小助手（本地 Chrome 扩展）
 // 浏览帖子数严格取账户页面近 100 日统计，仅在开始、结束或点击数字时同步。
 
 // 获取当前站点域名
@@ -1910,8 +1910,12 @@ class BrowseController {
 
         // 阅读接口守卫：依赖 page-hook.js 在页面主世界观测 /topics/timings 的真实响应
         this.readGuardPaused = false;
-        this.readGuardResumeTimer = null;
         this.readGuardCountdownTimer = null;
+        this.readGuardScheduled = !isNewWindow && this.getSessionStorage('readGuardScheduled', false);
+        if (isNewWindow) {
+            this.setSessionStorage('readGuardPaused', false);
+            this.setSessionStorage('readGuardScheduled', false);
+        }
         this.readGuard = typeof window.AotuReadGuard === 'function'
             ? new window.AotuReadGuard({
                 baseUrl: BASE_URL,
@@ -3712,6 +3716,35 @@ class BrowseController {
                 display: none;
             }
 
+            .linuxdo-helper-panel .read-guard-info {
+                padding: 8px 10px;
+                margin-top: 6px;
+                border-radius: 8px;
+                background: rgba(12, 17, 44, .30);
+                color: white;
+                font-size: 12px;
+                line-height: 1.5;
+                overflow-wrap: anywhere;
+                white-space: pre-line;
+            }
+
+            .linuxdo-helper-panel .read-guard-info button {
+                display: block;
+                width: 100%;
+                margin-top: 6px;
+                padding: 5px;
+                background: white;
+                border: 0;
+                border-radius: 6px;
+                font: inherit;
+                font-weight: 600;
+                color: #394b97;
+                cursor: pointer;
+            }
+
+            .linuxdo-helper-panel .read-guard-info[hidden],
+            .linuxdo-helper-panel .read-guard-info button[hidden] { display: none; }
+
             .main-action-btn {
                 width: 100%;
                 padding: 8px 12px;
@@ -4387,6 +4420,25 @@ class BrowseController {
             : `<span class="btn-icon">▶</span><span class="btn-text">${this.t('startReading')}</span>`;
         this.button.addEventListener("click", () => this.handleButtonClick());
 
+        this.guardInfo = document.createElement('div');
+        this.guardInfo.className = 'read-guard-info';
+        this.guardInfo.hidden = true;
+        this.guardInfo.innerHTML = '<strong></strong><div></div><div></div><button type="button" hidden>跳过本地冷却并开始</button>';
+        this.guardInfo.querySelector('button').addEventListener('click', event => {
+            if (!event.isTrusted || !this.readGuard?.getStatus().canSkipLocal) return;
+            if (!window.confirm('跳过助手的本地等待并开始自动阅读？')) return;
+            const status = this.readGuard.resetForManualStart({ skipLocal: true });
+            if (status.blocked) {
+                this.showNotification('冷却状态已变化，请查看最新提示');
+                this.renderReadGuard();
+                return;
+            }
+            const wasPaused = this.readGuardPaused;
+            this.renderReadGuard();
+            if (!wasPaused) void this.handleButtonClick();
+        });
+        this.renderReadGuard();
+
         // 阅读统计显示区域（始终显示在按钮下方）
         this.readStatsContainer = document.createElement("div");
         this.readStatsContainer.className = "read-stats-container";
@@ -4716,6 +4768,7 @@ class BrowseController {
             tab3Content.setAttribute("data-tab", "3");
             tab3Content.innerHTML = `<div class="lda-tab-content-title">${this.t('sectionAutoRead')}</div>`;
             tab3Content.appendChild(this.button);
+            tab3Content.appendChild(this.guardInfo);
             tab3Content.appendChild(this.readStatsContainer);
             tab3Content.appendChild(this.likeCounterContainer);
             tab3Content.appendChild(this.autoLikeStatusContainer);
@@ -4866,12 +4919,13 @@ class BrowseController {
             this.autoSectionContent = document.createElement("div");
             this.autoSectionContent.className = "section-collapsible-content";
             // 根据运行状态决定初始折叠状态：停止时折叠，运行时展开
-            if (!this.autoRunning) {
+            if (!this.autoRunning && !this.readGuard?.isBlocked()) {
                 autoSection.classList.add('collapsed');
                 this.autoSectionContent.classList.add('collapsed');
             }
 
             this.autoSectionContent.appendChild(this.button);
+            this.autoSectionContent.appendChild(this.guardInfo);
             this.autoSectionContent.appendChild(this.readStatsContainer);
             this.autoSectionContent.appendChild(this.likeCounterContainer);
             this.autoSectionContent.appendChild(this.autoLikeStatusContainer);
@@ -6099,7 +6153,7 @@ class BrowseController {
         const section = document.createElement('div');
         section.innerHTML = `
             <p style="font-size:12px; line-height:1.6; color:white; margin:4px 0 10px">
-                在扩展专页导入订阅并手动切换 Linux.do 节点。切换不会改变阅读冷却时间。
+                在扩展专页导入订阅并手动切换 Linux.do 节点。切换不会缩短站点指定的等待时间。
             </p>
             <button type="button" class="reveal-users-btn">打开节点切换 ↗</button>`;
         section.querySelector('button').addEventListener('click', async event => {
@@ -6501,9 +6555,7 @@ class BrowseController {
 
     // ========== 阅读接口限流守卫 ==========
     clearReadGuardTimers() {
-        clearTimeout(this.readGuardResumeTimer);
         clearInterval(this.readGuardCountdownTimer);
-        this.readGuardResumeTimer = null;
         this.readGuardCountdownTimer = null;
     }
 
@@ -6513,6 +6565,53 @@ class BrowseController {
             ? `<span class="btn-icon">⏸</span><span class="btn-text">${this.t('stopReading')}</span>`
             : `<span class="btn-icon">▶</span><span class="btn-text">${this.t('startReading')}</span>`;
         this.button.classList.toggle('running', !!running);
+    }
+
+    // 两种布局共用。停止自动阅读时也显示站点当前的等待要求。
+    renderReadGuard() {
+        if (!this.readGuard || !this.guardInfo) return;
+        const status = this.readGuard.getStatus();
+        if (!status.blocked) {
+            if (this.guardInfo.hidden && !this.readGuardPaused) return;
+            this.guardInfo.hidden = true;
+            this.clearReadGuardTimers();
+            if (this.readGuardPaused) void this.resumeAfterReadGuard();
+            else this.setButtonState(this.autoRunning);
+            return;
+        }
+
+        this.guardInfo.hidden = false;
+        const [title, detail, timing, skip] = this.guardInfo.children;
+        const remaining = this.formatReadingElapsed(Math.ceil(status.remainingMs / 1000) * 1000);
+        const until = new Date(status.blockedUntil).toLocaleString('zh-CN', { hour12: false });
+        const update = (node, value) => {
+            if (node.textContent !== value) node.textContent = value;
+        };
+        update(title, status.reasonText);
+        update(detail, status.explanation);
+        const deadline = status.remainingMs > 0 ? '预计解除 ' + until + '\n剩余 ' + remaining : '';
+        const hint = status.manualOnly ? (status.reason === 'challenge' ? '需完成验证' : '需手动开始')
+            : status.canSkipLocal ? '检测到出口 IP 变化后会解除本地暂停' : '';
+        update(timing, [deadline, hint].filter(Boolean).join('\n'));
+        skip.hidden = !status.canSkipLocal;
+        const label = status.manualOnly ? this.t('startReading')
+            : this.readGuardPaused ? '取消自动恢复' : '到期自动开始阅读';
+        if (this.button.querySelector('.btn-text')?.textContent !== label) {
+            this.button.innerHTML = '<span class="btn-icon">⏳</span><span class="btn-text"></span>';
+            this.button.querySelector('.btn-text').textContent = label;
+            this.button.classList.remove('running');
+        }
+        if (this.readGuardCountdownTimer === null && status.remainingMs > 0) {
+            this.readGuardCountdownTimer = setInterval(() => this.renderReadGuard(), 1000);
+        }
+        if (!status.remainingMs) this.clearReadGuardTimers();
+        if (status.canSkipLocal && !status.manualOnly) {
+            void this.readGuard.checkLocalNetwork().then(changed => {
+                if (!changed) return;
+                this.showNotification('出口 IP 已变化，已解除助手本地暂停');
+                this.renderReadGuard();
+            });
+        }
     }
 
     // 页面加载时恢复冷却状态（冷却期间页面可能被刷新或跳转）
@@ -6535,9 +6634,10 @@ class BrowseController {
     }
 
     handleReadGuardBlock(status) {
-        console.warn('[阅读守卫] 触发暂停', status);
+        console.warn('[阅读守卫] 触发暂停', status.reason, status.blockedUntil);
         if (!this.autoRunning && !this.readGuardPaused) {
             // 未在自动阅读（手动浏览）时只提示，状态已被守卫记录，冷却内不允许启动
+            this.renderReadGuard();
             this.showNotification(`⚠️ ${status.reasonText}`);
             return;
         }
@@ -6561,7 +6661,9 @@ class BrowseController {
         if (status.manualOnly) {
             this.readGuardPaused = false;
             this.setSessionStorage('readGuardPaused', false);
-            this.setButtonState(false);
+            this.readGuardScheduled = false;
+            this.setSessionStorage('readGuardScheduled', false);
+            this.renderReadGuard();
             const tip = status.reason === 'challenge'
                 ? '请在当前页面完成验证（不要关闭页面），然后再点击开始阅读'
                 : '已连续多次触发限流，自动恢复已关闭，请稍后手动开始';
@@ -6573,24 +6675,12 @@ class BrowseController {
         this.setSessionStorage('readGuardPaused', true);
 
         if (!silent) {
-            const resumeAt = new Date(status.blockedUntil).toLocaleTimeString();
+            const resumeAt = new Date(status.blockedUntil).toLocaleString('zh-CN', { hour12: false });
             const hint = status.detail?.hint ? `\n${status.detail.hint}` : '';
             this.showNotification(`⏳ ${status.reasonText}\n已暂停，预计 ${resumeAt} 自动恢复（点击按钮可取消）${hint}`);
         }
 
-        const renderCountdown = () => {
-            const remaining = this.readGuard?.getStatus().remainingMs || 0;
-            if (this.button) {
-                this.button.innerHTML = `<span class="btn-icon">⏳</span><span class="btn-text">冷却 ${this.formatReadingElapsed(remaining)}</span>`;
-                this.button.classList.remove('running');
-            }
-        };
-        renderCountdown();
-        this.readGuardCountdownTimer = setInterval(renderCountdown, 1000);
-        this.readGuardResumeTimer = setTimeout(
-            () => void this.resumeAfterReadGuard(),
-            Math.min(2147483647, Math.max(1000, status.remainingMs + 500))
-        );
+        this.renderReadGuard();
     }
 
     async resumeAfterReadGuard() {
@@ -6605,6 +6695,15 @@ class BrowseController {
 
         this.readGuardPaused = false;
         this.setSessionStorage('readGuardPaused', false);
+        this.guardInfo.hidden = true;
+        if (this.readGuardScheduled) {
+            // 停止状态下预约的首次启动，也要通过每日数量和点赞上限检查。
+            this.readGuardScheduled = false;
+            this.setSessionStorage('readGuardScheduled', false);
+            this.setButtonState(false);
+            await this.handleButtonClick();
+            return;
+        }
         this.autoRunning = true;
         this.setSessionStorage('autoRunning', true);
         this.readingStartedAt = Date.now() - (this.lastReadingElapsedMs || 0);
@@ -9012,8 +9111,11 @@ class BrowseController {
 
     async handleButtonClick() {
         if (this.readGuardPaused) {
-            // 冷却倒计时中点击 = 取消自动恢复
-            this.stopAutoReading();
+            this.readGuardPaused = false;
+            this.readGuardScheduled = false;
+            this.setSessionStorage('readGuardPaused', false);
+            this.setSessionStorage('readGuardScheduled', false);
+            this.renderReadGuard();
             this.showNotification('已取消限流冷却后的自动恢复');
             return;
         }
@@ -9024,10 +9126,16 @@ class BrowseController {
             if (this.readGuard) {
                 const status = this.readGuard.resetForManualStart();
                 if (status.blocked) {
-                    const minutes = Math.ceil(status.remainingMs / 60000);
-                    this.showNotification(`${status.reasonText}，请约 ${minutes} 分钟后再开始阅读`);
+                    if (status.manualOnly) {
+                        this.showNotification(status.reasonText + '，请在倒计时结束后手动开始');
+                    } else {
+                        this.readGuardScheduled = true;
+                        this.setSessionStorage('readGuardScheduled', true);
+                        this.enterReadGuardPause(status);
+                    }
                     return;
                 }
+                this.renderReadGuard();
             }
 
             // 阅读限制按“今日已读”计算，达到当天目标后不再启动。
@@ -9773,6 +9881,8 @@ class BrowseController {
         this.clearReadGuardTimers();
         this.readGuardPaused = false;
         this.setSessionStorage('readGuardPaused', false);
+        this.readGuardScheduled = false;
+        this.setSessionStorage('readGuardScheduled', false);
         this.stopScrolling();
         this.stopNavigationGuard();
         this.autoRunning = false;
@@ -9783,6 +9893,7 @@ class BrowseController {
         this.button.innerHTML = `<span class="btn-icon">▶</span><span class="btn-text">${this.t('startReading')}</span>`;
         this.button.classList.remove('running');
 
+        this.renderReadGuard();
         // 清理所有定时器
         if (this.navigationTimeout) {
             clearTimeout(this.navigationTimeout);

@@ -81,6 +81,140 @@ function makeEnv({ verifyLastRead = () => 999, screenTrack = null } = {}) {
 const tick = (ms = 20) => new Promise(r => setTimeout(r, ms));
 
 const tests = {
+  async '旧的 24 小时记录保留绝对时间，缺少错误码时范围未知'() {
+    const { win } = makeEnv();
+    const deadline = Date.now() + 544 * 60000;
+    win.localStorage.setItem('autolinuxdo_read_guard_v1', JSON.stringify({
+      reason: 'rate_limit', scope: 'ip', blockedUntil: deadline,
+      detail: { path: '/topics/timings', status: 429, retryAfter: '85355' },
+      history: [{ at: deadline - 86403000, cooldown: 86403000, reason: 'rate_limit',
+        detail: {path:'/topics/timings', status:429, retryAfter:'86400'} }]
+    }));
+    let requests = 0;
+    const g = new win.AotuReadGuard({fetch: () => { requests++; }});
+    const s = g.getStatus();
+    assert.match(s.explanation, /topics\/timings · 限流范围未知/);
+    assert.match(s.explanation, /Retry-After 86400 秒/);
+    assert.strictEqual(s.canSkipLocal, false);
+    assert.strictEqual(await g.checkLocalNetwork(), false);
+    assert.strictEqual(requests, 0);
+    assert.strictEqual(g.resetForManualStart({skipLocal:true}).blockedUntil, deadline);
+    g.block('server_error');
+    assert.strictEqual(g.getStatus().reason, 'rate_limit');
+  },
+
+  async '不同限流原因以最长等待为准，已读校验同时读取响应头和响应体'() {
+    const { win } = makeEnv();
+    const g = new win.AotuReadGuard({fetch: async () => ({
+      status: 429,
+      headers: {get: key => key === 'Retry-After' ? '45' : 'user_daily'},
+      json: async () => ({extras: {wait_seconds: 7200}})
+    })});
+    g.handleRequest({kind:'timings', topicId:7, postNumbers:[1], status:200});
+    await g.beforeLeaveTopic(7);
+    const s = g.getStatus();
+    assert.match(s.explanation, /已读进度校验 · 按账号限流 · user_daily/);
+    assert.match(s.explanation, /wait_seconds 7200 秒/);
+    assert.ok(s.remainingMs >= 7200000);
+    g.handleRequest({kind:'timings', status:429, errorCode:'ip_10_secs_limit', retryAfter:'12'});
+    assert.strictEqual(g.getStatus().explanation, s.explanation);
+    assert.strictEqual(g.getStatus().blockedUntil, s.blockedUntil);
+  },
+
+  async '手动跳过本地暂停，同源标签页同步解除，站点队列等待不可跳过'() {
+    const { win, storageListeners } = makeEnv();
+    const a = new win.AotuReadGuard();
+    a.block('no_effect');
+    const b = new win.AotuReadGuard();
+    assert.strictEqual(a.resetForManualStart().canSkipLocal, true);
+    assert.strictEqual(a.resetForManualStart({skipLocal:true}).blocked, false);
+    storageListeners.forEach(fn => fn({key:'autolinuxdo_read_guard_v1'}));
+    assert.strictEqual(b.isBlocked(), false);
+    b.block('rate_limit', {waitMs: 45000, detail:{source:'screen-track'}});
+    assert.strictEqual(b.resetForManualStart({skipLocal:true}).blocked, true);
+    assert.doesNotMatch(b.getStatus().reasonText, /429/);
+  },
+
+  async '本地暂停只在前台检测 IP，检测失败、重复地址及 IPv6 等价写法均不解除'() {
+    const { win, store } = makeEnv();
+    const responses = ['ip=2001:db8::1', 'invalid', 'ip=2001:db8:0::1', 'ip=2001:db8::2'];
+    const requests = [];
+    const g = new win.AotuReadGuard({ fetch: async (url, options) => {
+      requests.push([url, options.credentials]);
+      return {ok:true, text:async () => responses.shift()};
+    }});
+    g.block('server_error');
+    win.document.hasFocus = () => false;
+    assert.strictEqual(await g.checkLocalNetwork(), false);
+    assert.strictEqual(requests.length, 0);
+    win.document.hasFocus = () => true;
+    assert.strictEqual(await g.checkLocalNetwork(), false);
+    assert.strictEqual(await g.checkLocalNetwork(), false);
+    assert.deepStrictEqual(requests, [[ORIGIN + '/cdn-cgi/trace', 'omit']]);
+    for (const changed of [false, false, true]) {
+      g.exitCheck.next = 0;
+      assert.strictEqual(await g.checkLocalNetwork(), changed);
+    }
+    assert.strictEqual(g.isBlocked(), false);
+    assert.doesNotMatch([...store.values()].join(''), /2001:db8/);
+  },
+
+  async '换网结果晚到时，不清除新出现的 429'() {
+    const { win } = makeEnv();
+    let finish;
+    const g = new win.AotuReadGuard({fetch: async () => ({ok:true, text:async () => 'ip=192.0.2.1'})});
+    g.block('server_error');
+    await g.checkLocalNetwork();
+    g.exitCheck.next = 0;
+    g.fetchImpl = () => new Promise(resolve => { finish = resolve; });
+    const pending = g.checkLocalNetwork();
+    g.handleRequest({kind:'timings', status:429, errorCode:'ip_1_day', retryAfter:'86400'});
+    finish({ok:true, text:async () => 'ip=192.0.2.2'});
+    assert.strictEqual(await pending, false);
+    assert.match(g.getStatus().explanation, /按 IP 限流/);
+    assert.ok(g.getStatus().remainingMs >= 86400000);
+  },
+
+  async '阅读面板重建后显示冷却，可预约、取消，到期重新检查每日上限'() {
+    const { win } = makeEnv();
+    const src = fs.readFileSync(path.join(root, 'content/assistant.js'), 'utf8');
+    const proto = vm.runInContext(src.slice(0, src.lastIndexOf('// 初始化\n')) + '\nBrowseController.prototype', win);
+    const memory = new Map();
+    const label = {};
+    const c = Object.assign(Object.create(proto), {
+      readGuard: new win.AotuReadGuard(), readGuardCountdownTimer:null,
+      button:{querySelector:()=>label, classList:{remove(){},toggle(){}}},
+      showNotification(){}, stopScrolling(){}, stopNavigationGuard(){},
+      setSessionStorage:(k,v)=>memory.set(k,v), t:k=>k,
+      stopAfterReadEnabled:true, todayReadCount:5, stopAfterReadCount:5,
+      updateReadStatsDisplay(){this.checkedLimit=true;}
+    });
+    try {
+      c.readGuard.handleRequest({kind:'timings', status:429, path:'/topics/timings', retryAfter:'86400'});
+      const deadline = c.readGuard.getStatus().blockedUntil;
+      for (let i=0; i<2; i++) {
+        c.guardInfo = {hidden:true, children:[{},{},{},{}]};
+        c.renderReadGuard();
+        assert.strictEqual(c.guardInfo.hidden, false);
+        assert.strictEqual(c.guardInfo.children[3].hidden, true);
+        assert.match(c.guardInfo.children[2].textContent, /预计解除 .*\n剩余 24:/);
+        assert.strictEqual(label.textContent, '到期自动开始阅读');
+      }
+      await c.handleButtonClick();
+      assert.strictEqual(label.textContent, '取消自动恢复');
+      assert.strictEqual(memory.get('readGuardScheduled'), true);
+      await c.handleButtonClick();
+      assert.strictEqual(memory.get('readGuardPaused'), false);
+      assert.strictEqual(c.readGuard.getStatus().blockedUntil, deadline);
+      await c.handleButtonClick();
+      c.readGuard.state.blockedUntil = Date.now() - 1;
+      c.renderReadGuard();
+      assert.strictEqual(c.checkedLimit, true);
+      assert.strictEqual(c.guardInfo.hidden, true);
+      assert.strictEqual(memory.get('readGuardScheduled'), false);
+    } finally { c.clearReadGuardTimers(); }
+  },
+
   async 'timings 200 + 服务端已计入 → effective'() {
     const { win, sendTimings } = makeEnv({ verifyLastRead: () => 5 });
     const blocks = [];

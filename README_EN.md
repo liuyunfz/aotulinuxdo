@@ -8,7 +8,7 @@ Based on [huades/aotulinuxdo](https://github.com/huades/aotulinuxdo) 2.6.6.
 
 ## Features
 
-- Reading pauses on HTTP 429 and respects the longer of the server’s wait hints. A challenge or five consecutive cooldowns require a manual restart. Click the countdown to cancel automatic resumption.
+- Reading pauses on HTTP 429 and respects the longer of the server’s wait hints. A challenge or five consecutive cooldowns require a manual restart. The reading panel shows the reason, countdown and expected end time. You can schedule or cancel automatic resumption in the same tab.
 - Click the extension icon to open Linux.do in a new tab.
 - Automatic reading, smooth scrolling, pauses, elapsed-time display and reading history.
 - Optional automatic likes with mode and minimum-like-count controls.
@@ -56,12 +56,16 @@ When new data is required, the extension reuses a [Connect account page](https:/
 
 Existing tabs, tabs activated by the user, and tabs navigated elsewhere are preserved. Sign-in, verification and read failures leave the page available for troubleshooting. Valid cached data renders immediately; automatic reading navigation does not reopen Connect.
 
+## Reading pauses in 2.7.3
+
+A local pause for failed requests, missing reports or stalled progress can be skipped after confirmation. During a local pause eligible for automatic resumption, the focused tab checks the same site's `/cdn-cgi/trace` every 30 seconds and clears the local pause if the exit IP changes. The address stays in memory for that page. Reloading establishes a new baseline. Failed checks leave the timer intact. Server rate limits, queue delays and verification requirements still apply.
+
 ## Site proxy in 2.7.2
 
 Open **Extension options** from the browser’s extension manager even if the forum is unavailable. The helper also links to this page from the **节点** tab or the collapsible section. Disable older copies of the extension before loading this fork.
 
 1. Enter the final HTTPS subscription URL and authorize its host. The importer accepts Clash YAML, JSON, newline-separated links and Base64 link lists, up to 2 MiB and 2,000 distinct nodes. It omits cookies and rejects redirects.
-2. Select an unauthenticated HTTP, HTTPS, SOCKS4 or SOCKS5 proxy and confirm. VLESS, Trojan, SS and VMess appear in the list as incompatible with direct browser connections. A local HTTP or SOCKS5 listener is optional. Node selection is manual and leaves reading cooldowns intact.
+2. Select an unauthenticated HTTP, HTTPS, SOCKS4 or SOCKS5 proxy and confirm. VLESS, Trojan, SS and VMess appear in the list as incompatible with direct browser connections. A local HTTP or SOCKS5 listener is optional. Node selection is manual and respects server wait times.
 3. Reopen the forum. A saved rule does not guarantee that the selected endpoint is reachable. **恢复原设置** clears this extension’s rule. Clearing the list preserves the rule.
 
 **Scope**. Regular windows route `linux.do`, `ldstatic.com` and all their subdomains through the selected endpoint, including Connect and the image CDN. Other hosts retain their previous routes. After upgrading from 2.7.0 or 2.7.1, select a node again. The extension removes its earlier rules on upgrade.

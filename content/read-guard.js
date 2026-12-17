@@ -34,6 +34,7 @@
 
   // 只有全局限流（按 IP / 用户）会影响所有请求；其它 429（例如点赞次数）不应停止阅读
   const GLOBAL_LIMIT_CODE_RE = /^(ip|id|user|global)[_-]/i;
+  const LOCAL_REASONS = new Set(['server_error', 'no_effect', 'silent_throttle']);
 
   const REASON_TEXT = Object.freeze({
     rate_limit: '阅读接口被限流（429）',
@@ -53,6 +54,26 @@
     return Number.isFinite(seconds) && seconds > 0 ? seconds : 0;
   }
 
+  // 只根据实际响应标注限流范围。旧版在缺少错误码时推测的 scope 不可靠。
+  function describe(reason, detail) {
+    const d = detail || {};
+    if (d.source === 'screen-track') return '站点阅读队列暂停发送';
+    if (reason === 'challenge') return '请完成网页验证后手动开始';
+    if (LOCAL_REASONS.has(reason)) {
+      const cause = d.hint || (d.status ? 'HTTP ' + d.status : reason === 'server_error' ? '网络请求失败' : '');
+      return ['助手本地暂停', cause].filter(Boolean).join(' · ');
+    }
+    const code = String(d.errorCode || '').slice(0, 80);
+    const scope = /^ip[_-]/i.test(code) ? '按 IP 限流'
+      : /^(user|id)[_-]/i.test(code) ? '按账号限流'
+      : /^global[_-]/i.test(code) ? '全站限流' : '限流范围未知';
+    const endpoint = d.source === 'verify' ? '已读进度校验' : d.path;
+    const hints = [];
+    if (d.retryAfter) hints.push('Retry-After ' + (/^\d+$/.test(d.retryAfter) ? d.retryAfter + ' 秒' : String(d.retryAfter).slice(0, 40)));
+    if (d.waitSeconds) hints.push('wait_seconds ' + d.waitSeconds + ' 秒');
+    return [[endpoint, scope, code].filter(Boolean).join(' · '), hints.join(' · ') || '未记录等待参数，按已保存的截止时间恢复'].join('\n');
+  }
+
   class ReadGuard {
     constructor(options = {}) {
       this.options = { ...DEFAULTS, ...(options.config || {}) };
@@ -67,13 +88,20 @@
       this.serverErrorCount = 0;
       this.hookSeen = false;
       this.state = this.loadState();
+      this.exitCheck = null;
 
       // 同源标签页同步暂停，避免其它已打开的页面继续自动阅读。
       this._onStorage = event => {
         if (event.key !== STATE_KEY) return;
         const shared = this.loadState();
+        if (this.getStatus().canSkipLocal && shared.releasedUntil === this.state.blockedUntil && !shared.blockedUntil) {
+          this.state = shared;
+          return;
+        }
         if (shared.blockedUntil <= now() && !shared.manualOnly) return;
-        if (shared.blockedUntil <= this.state.blockedUntil && !shared.manualOnly) return;
+        const replacesLocal = LOCAL_REASONS.has(this.state.reason) && !LOCAL_REASONS.has(shared.reason);
+        if (!replacesLocal && shared.blockedUntil <= this.state.blockedUntil && !shared.manualOnly) return;
+        if (this.isBlocked() && !LOCAL_REASONS.has(this.state.reason) && LOCAL_REASONS.has(shared.reason)) return;
         shared.blockedUntil = Math.max(shared.blockedUntil, this.state.blockedUntil);
         shared.manualOnly ||= this.state.manualOnly;
         this.state = shared;
@@ -99,7 +127,15 @@
       };
       try {
         const raw = localStorage.getItem(STATE_KEY);
-        return raw ? { ...empty, ...JSON.parse(raw) } : empty;
+        if (!raw) return empty;
+        const state = { ...empty, ...JSON.parse(raw) };
+        // 旧版保留最长截止时间，但 detail 可能来自稍后一次更短的响应。
+        if (state.blockedUntil > now() && !state.manualOnly && Array.isArray(state.history)) {
+          const entry = state.history.find(item => item?.reason === state.reason &&
+            item.at + item.cooldown === state.blockedUntil && item.detail);
+          if (entry) state.detail = entry.detail;
+        }
+        return state;
       } catch (_) {
         return empty;
       }
@@ -119,7 +155,11 @@
       return {
         blocked,
         reason: blocked ? this.state.reason : null,
-        reasonText: blocked ? (REASON_TEXT[this.state.reason] || this.state.reason) : null,
+        reasonText: !blocked ? null : this.state.detail?.source === 'screen-track' ? '阅读队列正在等待'
+          : this.state.detail?.source === 'verify' && this.state.reason !== 'challenge' ? '已读校验被限流（429）'
+          : REASON_TEXT[this.state.reason] || '阅读已暂停',
+        explanation: blocked ? describe(this.state.reason, this.state.detail) : '',
+        canSkipLocal: remainingMs > 0 && LOCAL_REASONS.has(this.state.reason),
         remainingMs,
         blockedUntil: this.state.blockedUntil || 0,
         manualOnly: !!this.state.manualOnly,
@@ -136,7 +176,20 @@
 
     // 用户手动开始时调用：清除需要人工处理的状态（例如已完成 CF 验证）。
     // 正在倒计时的 429 冷却不会被清除，返回剩余状态供调用方提示。
-    resetForManualStart() {
+    resetForManualStart({ skipLocal = false } = {}) {
+      if (skipLocal && this.getStatus().canSkipLocal) {
+        const shared = this.loadState();
+        // 确认框或网络请求返回时，另一个标签页可能已遇到新的限制。
+        if (shared.blockedUntil !== this.state.blockedUntil || shared.reason !== this.state.reason || shared.manualOnly !== this.state.manualOnly) {
+          if (shared.blockedUntil > now() || shared.manualOnly) this.state = shared;
+          return this.getStatus();
+        }
+        this.state.releasedUntil = this.state.blockedUntil;
+        this.state.blockedUntil = 0;
+        this.state.lastBlockEndsAt = 0;
+        this.state.streak = 0;
+        this.serverErrorCount = 0;
+      }
       if (this.state.blockedUntil <= now()) {
         this.state.manualOnly = false;
         this.state.blockedUntil = 0;
@@ -149,10 +202,43 @@
       return this.getStatus();
     }
 
+    // 仅在本地暂停中检查当前站点的出口。基准 IP 留在内存，换页后重新建立。
+    async checkLocalNetwork() {
+      const status = this.getStatus();
+      if (!status.canSkipLocal || status.manualOnly || !document.hasFocus()) return false;
+      if (this.exitCheck?.until !== status.blockedUntil) {
+        this.exitCheck = { until: status.blockedUntil, next: 0, ip: null };
+      }
+      const check = this.exitCheck;
+      if (now() < check.next) return false;
+      check.next = now() + 30000;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      try {
+        const response = await this.fetchImpl(this.baseUrl + '/cdn-cgi/trace', {
+          credentials: 'omit', cache: 'no-store', redirect: 'error', signal: controller.signal
+        });
+        if (!response.ok) return false;
+        const ip = (await response.text()).match(/^ip=([\da-f:.]+)\s*$/im)?.[1];
+        if (!ip || (!ip.includes(':') && !/^\d+\.\d+\.\d+\.\d+$/.test(ip)) ||
+            this.exitCheck !== check || this.state.blockedUntil !== check.until ||
+            this.state.manualOnly || !this.getStatus().canSkipLocal) return false;
+        // 规范化 IPv6，避免同一地址的不同写法被当成换网。
+        const host = new URL('https://' + (ip.includes(':') ? '[' + ip + ']' : ip)).hostname;
+        check.ip ||= host;
+        return check.ip !== host && !this.resetForManualStart({ skipLocal: true }).blocked;
+      } catch (_) {
+        return false;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
     // ---------- 判定 ----------
     block(reason, { waitMs = null, manualOnly = false, detail = null } = {}) {
       const t = now();
       const current = this.getStatus();
+      if (current.blocked && !LOCAL_REASONS.has(current.reason) && LOCAL_REASONS.has(reason)) return current;
 
       // 冷却结束后不久又被限流 → 连续限流
       const isRepeat = this.state.lastBlockEndsAt && t - this.state.lastBlockEndsAt < this.options.streakWindowMs;
@@ -170,10 +256,14 @@
 
       const giveUp = !manualOnly && streak >= this.options.maxAutoResumeStreak;
       const blockedUntil = Math.max(this.state.blockedUntil || 0, manualOnly ? 0 : t + cooldown);
+      // 较短的重复响应不能覆盖决定当前截止时间的原因。
+      const keepReason = current.remainingMs > 0 && !manualOnly && current.blockedUntil > t + cooldown &&
+        !LOCAL_REASONS.has(current.reason);
       this.state = {
         ...this.state,
-        reason,
-        detail,
+        reason: keepReason ? current.reason : reason,
+        detail: keepReason ? current.detail : detail,
+        releasedUntil: 0,
         manualOnly: this.state.manualOnly || manualOnly || giveUp,
         blockedUntil,
         streak,
@@ -184,7 +274,7 @@
 
       const status = { ...this.getStatus(), gaveUp: giveUp };
       // 已处于同一冷却中的重复 429 只延长时间，不重复通知
-      if (!current.blocked || current.reason !== reason || status.manualOnly !== current.manualOnly) {
+      if (!current.blocked || current.reason !== status.reason || status.manualOnly !== current.manualOnly) {
         this.onBlock(status);
       }
       return status;
@@ -308,8 +398,11 @@
           signal: controller.signal
         });
         if (response.status === 429) {
-          const retryAfter = retrySeconds(response.headers.get('Retry-After'));
-          return { checked: false, rateLimited: true, retryAfter: Number.isFinite(retryAfter) ? retryAfter : null };
+          const retryAfter = response.headers.get('Retry-After');
+          const errorCode = response.headers.get('Discourse-Rate-Limit-Error-Code');
+          let waitSeconds = null;
+          try { waitSeconds = Number((await response.json())?.extras?.wait_seconds) || null; } catch (_) {}
+          return { checked: false, rateLimited: true, retryAfter, errorCode, waitSeconds };
         }
         if (response.status === 403 && response.headers.get('cf-mitigated')) {
           return { checked: false, challenge: true };
@@ -365,7 +458,9 @@
       if (this.verifyEnabled && stats.maxOkPost > 0) {
         const verdict = await this.verifyTopic(topicId, stats.maxOkPost);
         if (verdict.rateLimited) {
-          const status = this.block('global_rate_limit', { waitMs: verdict.retryAfter ? verdict.retryAfter * SECOND : null, detail: { topicId, source: 'verify' } });
+          const { retryAfter, waitSeconds, errorCode } = verdict;
+          const waitMs = Math.max(retrySeconds(retryAfter), waitSeconds || 0) * SECOND;
+          const status = this.block('global_rate_limit', { waitMs, detail: { topicId, source: 'verify', status: 429, retryAfter, waitSeconds, errorCode } });
           return { proceed: false, effective: null, reason: status.reason };
         }
         if (verdict.challenge) {
@@ -393,6 +488,7 @@
     }
 
     destroy() {
+      this.exitCheck = null;
       window.removeEventListener('message', this._onMessage);
       window.removeEventListener('storage', this._onStorage);
       this.pendingReplies.clear();
