@@ -21,7 +21,7 @@
         <div><div class="caption"><i></i>当前规则</div><strong id="route">正在读取浏览器设置…</strong></div>
         <button id="restore" disabled>恢复原设置</button>
       </div>
-      <p>普通窗口中，linux.do 和 ldstatic.com 及其所有子域名使用所选节点，包括 connect.linux.do 和图片 CDN。其他网站沿用原有路径。切换不会缩短站点指定的等待时间。</p>
+      <p>普通窗口中，linux.do 和 ldstatic.com 及其所有子域名使用所选节点，包括 connect.linux.do 和图片 CDN。其他网站沿用原有路径。换网后，助手会等待阅读接口上报成功再结束旧的 429 倒计时。</p>
       <div id="system" hidden>
         <p>Chrome 和 Edge 不向扩展提供系统分流规则。如果使用了系统代理、自动检测或 PAC，请保持此项关闭。</p>
         <label><input id="direct" type="checkbox" autocomplete="off">我已确认系统未启用代理，其他网站原本全部直连</label>

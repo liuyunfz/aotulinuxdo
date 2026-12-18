@@ -39,6 +39,15 @@
   // 相同截止时间也可能来自不同的 429。确认重试只针对用户看到的那一次。
   const blockTime = state => state.history?.at(-1)?.at || 0;
 
+  // 只观察阅读上报的 429。其他接口、账号限制和人工验证必须独立处理。
+  function canObserveRecovery(state) {
+    const d = state.detail;
+    return state.blockedUntil > now() && !state.manualOnly && !state.verificationRequired &&
+      d?.status === 429 && /^\/topics\/timings\/?$/.test(d.path) && !d.source &&
+      (state.reason === 'rate_limit' || (state.reason === 'global_rate_limit' && /^ip[_-]/i.test(d.errorCode))) &&
+      !/^(user|id|global)[_-]/i.test(d.errorCode || '') && !state.otherLimit;
+  }
+
   const REASON_TEXT = Object.freeze({
     rate_limit: '阅读接口被限流（429）',
     global_rate_limit: '站点全局限流（429）',
@@ -83,6 +92,7 @@
       this.onBlock = typeof options.onBlock === 'function' ? options.onBlock : () => {};
       this.onEvent = typeof options.onEvent === 'function' ? options.onEvent : () => {};
       this.onRetryElsewhere = options.onRetryElsewhere || (() => {});
+      this.onRecovery = options.onRecovery || (() => {});
       this.fetchImpl = options.fetch || ((...args) => fetch(...args));
       this.baseUrl = options.baseUrl || window.location.origin;
       this.verifyEnabled = options.verifyEnabled !== false;
@@ -100,10 +110,13 @@
         if (event.key !== STATE_KEY) return;
         const shared = this.loadState();
         if (this.getStatus().canRetry429 && shared.releasedUntil === this.state.blockedUntil &&
-            !shared.blockedUntil && shared.releaseKind === 'manual429' && blockTime(shared) === blockTime(this.state)) {
+            !shared.blockedUntil && ['manual429', 'reported'].includes(shared.releaseKind) &&
+            blockTime(shared) === blockTime(this.state)) {
           this.state = shared;
+          this.exitCheck = null;
           this.lastReport = null;
-          this.onRetryElsewhere();
+          if (shared.releaseKind === 'reported') this.onRecovery();
+          else this.onRetryElsewhere();
           return;
         }
         if (this.getStatus().canSkipLocal && shared.releasedUntil === this.state.blockedUntil && !shared.blockedUntil) {
@@ -118,6 +131,7 @@
         shared.blockedUntil = Math.max(shared.blockedUntil, this.state.blockedUntil);
         shared.manualOnly ||= this.state.manualOnly;
         this.state = shared;
+        this.exitCheck = null;
         this.lastReport = null;
         this.onBlock(this.getStatus());
       };
@@ -178,6 +192,8 @@
           this.state.detail?.status === 429 && !this.state.verificationRequired,
         blockTime: blockTime(this.state),
         lastReport: this.lastReport,
+        observingRecovery: canObserveRecovery(this.state),
+        exitChanged: !!this.exitCheck?.changedAt,
         remainingMs,
         blockedUntil: this.state.blockedUntil || 0,
         manualOnly: !!this.state.manualOnly,
@@ -214,6 +230,7 @@
         this.serverErrorCount = 0;
       }
       if (this.state.blockedUntil <= now()) {
+        this.exitCheck = null;
         this.lastReport = null;
         this.state.verificationRequired = false;
         this.state.manualOnly = false;
@@ -227,10 +244,10 @@
       return this.getStatus();
     }
 
-    // 仅在本地暂停中检查当前站点的出口。基准 IP 留在内存，换页后重新建立。
+    // 基准 IP 仅留在当前页内存。换网本身不触发重试，不向阅读接口发探测请求。
     async checkLocalNetwork() {
       const status = this.getStatus();
-      if (!status.canSkipLocal || status.manualOnly || !document.hasFocus()) return false;
+      if ((!status.canSkipLocal && !status.observingRecovery) || status.manualOnly || !document.hasFocus()) return false;
       if (this.exitCheck?.until !== status.blockedUntil) {
         this.exitCheck = { until: status.blockedUntil, next: 0, ip: null };
       }
@@ -247,16 +264,43 @@
         const ip = (await response.text()).match(/^ip=([\da-f:.]+)\s*$/im)?.[1];
         if (!ip || (!ip.includes(':') && !/^\d+\.\d+\.\d+\.\d+$/.test(ip)) ||
             this.exitCheck !== check || this.state.blockedUntil !== check.until ||
-            this.state.manualOnly || !this.getStatus().canSkipLocal) return false;
+            this.state.manualOnly || this.state.blockedUntil <= now()) return false;
         // 规范化 IPv6，避免同一地址的不同写法被当成换网。
         const host = new URL('https://' + (ip.includes(':') ? '[' + ip + ']' : ip)).hostname;
         check.ip ||= host;
+        if (status.observingRecovery) {
+          if (!canObserveRecovery(this.state)) return false;
+          if (host === check.ip) check.changedAt = 0;
+          else if (check.previous !== host) check.changedAt = now();
+          check.previous = host;
+          return false;
+        }
         return check.ip !== host && !this.resetForManualStart({ skipLocal: true }).blocked;
       } catch (_) {
         return false;
       } finally {
         clearTimeout(timer);
       }
+    }
+
+    // 只接受换网后新发起、由同一站点正常接收的阅读上报。
+    confirmRecovery(report) {
+      const check = this.exitCheck;
+      if (!check?.changedAt || !canObserveRecovery(this.state) || check.until !== this.state.blockedUntil ||
+          !(report.startedAt > check.changedAt && report.startedAt <= report.at && report.at <= now()) ||
+          !report.validReport || report.cfMitigated || !report.topicId || !(report.totalMs > 0) ||
+          !report.postNumbers?.length || !this.lastReport) return;
+      const shared = this.loadState();
+      if (!canObserveRecovery(shared) || shared.blockedUntil !== check.until ||
+          shared.detail.path !== report.path || blockTime(shared) !== blockTime(this.state)) return;
+      this.state = {
+        ...shared, releasedUntil: check.until, releaseKind: 'reported', blockedUntil: 0,
+        lastBlockEndsAt: now(), reason: null, detail: null, noEffectStreak: 0, silentFailStreak: 0
+      };
+      this.exitCheck = null;
+      this.lastReport = null;
+      this.saveState();
+      this.onRecovery();
     }
 
     // ---------- 判定 ----------
@@ -284,12 +328,17 @@
       // 较短的重复响应不能覆盖决定当前截止时间的原因。
       const keepReason = current.remainingMs > 0 && !manualOnly && current.blockedUntil > t + cooldown &&
         !LOCAL_REASONS.has(current.reason);
+      // 同时存在不同限制时，单次阅读成功不能证明其它接口也已恢复。
+      const otherLimit = current.blocked && !LOCAL_REASONS.has(current.reason) &&
+        (!canObserveRecovery(this.state) || !canObserveRecovery({ reason, detail, blockedUntil }));
+      this.exitCheck = null;
       this.lastReport = null;
       this.state = {
         ...this.state,
         reason: keepReason ? current.reason : reason,
         detail: keepReason ? current.detail : detail,
         releasedUntil: 0,
+        otherLimit,
         releaseKind: null,
         verificationRequired: this.state.verificationRequired || current.reason === 'challenge' || reason === 'challenge',
         manualOnly: this.state.manualOnly || manualOnly || giveUp,
@@ -368,11 +417,12 @@
       const stats = r.topicId ? this.getTopicStats(r.topicId) : null;
       if (stats) stats.lastStatus = r.status;
 
-      // 仅展示本页后续的真实上报结果。普通 GET、跳转和限流前发出的迟到响应不能证明恢复。
+      // 普通 GET、跳转和限流前发出的迟到响应不能证明恢复。
       if (r.method === 'POST' && r.path === this.state.detail?.path && r.startedAt > blockTime(this.state) &&
           this.getStatus().canRetry429) {
-        this.lastReport = r.status >= 200 && r.status < 300 && r.validReport
+        this.lastReport = r.status >= 200 && r.status < 300 && r.validReport && !r.cfMitigated
           ? { at: r.at, status: r.status } : null;
+        if (this.lastReport) this.confirmRecovery(r);
       }
 
       if (r.status >= 200 && r.status < 300) {

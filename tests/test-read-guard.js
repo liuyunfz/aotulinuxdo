@@ -80,7 +80,109 @@ function makeEnv({ verifyLastRead = () => 999, screenTrack = null } = {}) {
 
 const tick = (ms = 20) => new Promise(r => setTimeout(r, ms));
 
+async function networkFixture(errorCode = null) {
+  const env = makeEnv();
+  const requests = [];
+  let address = '192.0.2.10';
+  let recoveries = 0;
+  const guard = new env.win.AotuReadGuard({
+    fetch: async (url, options) => {
+      requests.push([url, options.credentials]);
+      return { ok: true, text: async () => 'ip=' + address };
+    },
+    onRecovery: () => recoveries++
+  });
+  guard.handleRequest({ kind:'timings', path:'/topics/timings', status:429, retryAfter:'86400', errorCode });
+  await guard.checkLocalNetwork();
+  const move = async (ip = '192.0.2.12') => {
+    address = ip;
+    if (guard.exitCheck) guard.exitCheck.next = 0;
+    await guard.checkLocalNetwork();
+    await tick(5);
+  };
+  return { ...env, requests, guard, move, recoveries:()=>recoveries };
+}
+
 const tests = {
+  async '出口变化后等待新的有效上报，成功后同步解除旧倒计时，不主动发送阅读请求'() {
+    for (const code of [null, 'ip_daily']) {
+      const {win, guard, move, recoveries, sendTimings, storageListeners, requests, store} = await networkFixture(code);
+      let synced = 0;
+      const peer = new win.AotuReadGuard({onRecovery:()=>synced++});
+      const until = guard.getStatus().blockedUntil;
+      await move();
+      assert.strictEqual(guard.getStatus().exitChanged, true);
+      assert.strictEqual(guard.getStatus().blockedUntil, until);
+      assert.deepStrictEqual(requests, Array(2).fill([ORIGIN+'/cdn-cgi/trace','omit']));
+      sendTimings(75, [4], {status:204});
+      await tick();
+      assert.strictEqual(guard.isBlocked(), false);
+      assert.strictEqual(recoveries(), 1);
+      storageListeners.forEach(fn=>fn({key:'autolinuxdo_read_guard_v1'}));
+      assert.strictEqual(peer.isBlocked(), false);
+      assert.strictEqual(synced, 1);
+      assert.strictEqual(requests.length, 2);
+      assert.doesNotMatch([...store.values()].join(''), /192\.0\.2/);
+      peer.destroy();
+      sendTimings(75, [5], {status:429,headers:{'retry-after':'600'}});
+      await tick();
+      assert.strictEqual(guard.isBlocked(), true);
+      assert.strictEqual(guard.getStatus().exitChanged, false);
+      assert.strictEqual(guard.getStatus().streak, 2);
+    }
+  },
+
+  async '换回原地址、迟到的响应、HTML、空上报和其他请求保留原限流'() {
+    const {guard, move, sendTimings, recoveries} = await networkFixture();
+    const until = guard.getStatus().blockedUntil;
+    await move();
+    const event = {kind:'timings', method:'POST', status:200, path:'/topics/timings', validReport:true,
+      startedAt: Date.now(), at:Date.now(), topicId:77, postNumbers:[1], totalMs:1000};
+    for (const patch of [{startedAt:guard.exitCheck.changedAt-1},{path:'/other'},{method:'GET'},
+      {validReport:false},{cfMitigated:'challenge'},{postNumbers:[]},{totalMs:0}]) {
+      guard.handleRequest({...event, ...patch});
+    }
+    sendTimings(77,[1],{status:200,headers:{'content-type':'text/html'}});
+    await tick();
+    await move('192.0.2.10');
+    assert.strictEqual(guard.getStatus().exitChanged, false);
+    sendTimings(77,[2],{status:200});
+    await tick();
+    assert.strictEqual(guard.getStatus().blockedUntil, until);
+    assert.strictEqual(recoveries(), 0);
+  },
+
+  async '账号、全局、混合限制、人工验证或手动暂停时不进行换网恢复'() {
+    for (const code of ['id_10_secs', 'user_daily', 'global_limit']) {
+      const {guard,requests} = await networkFixture(code);
+      assert.strictEqual(requests.length, 0);
+      assert.strictEqual(guard.getStatus().observingRecovery, false);
+    }
+    for (const other of ['challenge', 'global_rate_limit', 'rate_limit']) {
+      const {guard,move,requests} = await networkFixture();
+      guard.block(other,{manualOnly: other==='challenge',detail:other==='rate_limit'
+        ? {source:'screen-track'} : {path:'/latest.json',status:429,errorCode:'ip_limit'}});
+      await move();
+      assert.strictEqual(guard.getStatus().observingRecovery, false);
+      assert.strictEqual(requests.length, 1);
+    }
+    const {guard} = await networkFixture();
+    guard.state.manualOnly = true;
+    assert.strictEqual(guard.getStatus().observingRecovery, false);
+  },
+
+  async '另一页在成功响应前记录了更新的 429，当前页不能清空它'() {
+    const {guard,win,move,recoveries} = await networkFixture();
+    await move();
+    const peer = new win.AotuReadGuard();
+    peer.handleRequest({kind:'timings',path:'/topics/timings',status:429,retryAfter:'20'});
+    guard.handleRequest({kind:'timings',path:'/topics/timings',method:'POST',status:200,
+      startedAt:Date.now(),at:Date.now(),validReport:true,topicId:41,totalMs:1,postNumbers:[1]});
+    assert.strictEqual(recoveries(), 0);
+    assert.strictEqual(guard.isBlocked(), true);
+    assert.strictEqual(new win.AotuReadGuard().isBlocked(),true);
+  },
+
   async '手动确认 429 后允许单次重试，其他页取消预约，再次限流重新暂停'() {
     const { win, sendTimings, storageListeners } = makeEnv();
     const blocks = [];
@@ -158,7 +260,8 @@ const tests = {
     assert.match(s.explanation, /Retry-After 86400 秒/);
     assert.strictEqual(s.canSkipLocal, false);
     assert.strictEqual(await g.checkLocalNetwork(), false);
-    assert.strictEqual(requests, 0);
+    assert.strictEqual(requests, 1);
+    assert.strictEqual(g.getStatus().exitChanged, false);
     assert.strictEqual(g.resetForManualStart({skipLocal:true}).blockedUntil, deadline);
     g.block('server_error');
     assert.strictEqual(g.getStatus().reason, 'rate_limit');

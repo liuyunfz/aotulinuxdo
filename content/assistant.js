@@ -1920,6 +1920,10 @@ class BrowseController {
             ? new window.AotuReadGuard({
                 baseUrl: BASE_URL,
                 onBlock: status => this.handleReadGuardBlock(status),
+                onRecovery: () => {
+                    if (!this.readGuardPaused) this.showNotification('换网后阅读上报成功，已结束旧的 429 倒计时');
+                    this.renderReadGuard();
+                },
                 onRetryElsewhere: () => {
                     this.cancelReadGuardResume();
                     this.renderReadGuard();
@@ -6145,7 +6149,7 @@ class BrowseController {
         const section = document.createElement('div');
         section.innerHTML = `
             <p style="font-size:12px; line-height:1.6; color:white; margin:4px 0 10px">
-                在扩展专页导入订阅并手动切换 Linux.do 节点。切换不会缩短站点指定的等待时间。
+                在扩展专页导入订阅并手动切换 Linux.do 节点。换网后，助手会等待阅读接口上报成功再结束旧的 429 倒计时。
             </p>
             <button type="button" class="reveal-users-btn">打开节点切换 ↗</button>`;
         section.querySelector('button').addEventListener('click', async event => {
@@ -6612,7 +6616,10 @@ class BrowseController {
         const hint = status.lastReport ? '本页上报成功 · HTTP ' + status.lastReport.status + ' · ' + new Date(status.lastReport.at).toLocaleTimeString()
             : status.manualOnly ? (status.reason === 'challenge' ? '需完成验证' : '需手动开始')
             : status.canSkipLocal ? '检测到出口 IP 变化后会解除本地暂停' : '';
-        update(timing, [deadline, hint].filter(Boolean).join('\n'));
+        const network = status.observingRecovery
+            ? status.exitChanged ? '出口 IP 已变化，等待下一次阅读上报成功' : '换网后阅读上报成功即可结束倒计时'
+            : '';
+        update(timing, [deadline, hint, network].filter(Boolean).join('\n'));
         skip.hidden = !status.canSkipLocal && !status.canRetry429;
         update(skip, status.canRetry429 ? '跳过 429 冷却并重试' : '跳过本地冷却并开始');
         const label = status.manualOnly ? this.t('startReading')
@@ -6626,7 +6633,7 @@ class BrowseController {
             this.readGuardCountdownTimer = setInterval(() => this.renderReadGuard(), 1000);
         }
         if (!status.remainingMs) this.clearReadGuardTimers();
-        if (status.canSkipLocal && !status.manualOnly) {
+        if ((status.canSkipLocal || status.observingRecovery) && !status.manualOnly) {
             void this.readGuard.checkLocalNetwork().then(changed => {
                 if (!changed) return;
                 this.showNotification('出口 IP 已变化，已解除助手本地暂停');
